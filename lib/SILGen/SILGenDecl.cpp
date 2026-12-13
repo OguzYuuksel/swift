@@ -1852,6 +1852,44 @@ public:
 
 namespace {
 
+/// A suffix binding owns one variable, but exposes an initialization for
+/// each of its fields to the enclosing tuple. This lets a tuple producer
+/// initialize all fields in a single evaluation, including pack expansions.
+class PackBindingInitialization final : public TupleInitialization {
+  InitializationPtr Suffix;
+  TemporaryInitializationPtr Temporary;
+  SILLocation Loc;
+
+public:
+  PackBindingInitialization(CanTupleType type, SILLocation loc)
+      : TupleInitialization(type), Loc(loc) {}
+
+  void addSuffix(SILGenFunction &SGF, InitializationPtr suffix, CanType type) {
+    Suffix = std::move(suffix);
+    auto *storage = Suffix.get();
+    // A loadable local 'let' normally binds a single SSA value. Assemble
+    // its fields in a temporary when the binding has no address of its own.
+    if (!storage->canSplitIntoTupleElements()) {
+      Temporary = SGF.emitTemporary(Loc, SGF.getTypeLowering(type));
+      storage = Temporary.get();
+    }
+
+    SmallVector<InitializationPtr, 4> buffer;
+    auto fields = storage->splitIntoTupleElements(SGF, Loc, type, buffer);
+    for (auto &field : fields)
+      SubInitializations.push_back(std::move(field));
+  }
+
+  void finishInitialization(SILGenFunction &SGF) override {
+    if (Temporary) {
+      Temporary->finishInitialization(SGF);
+      auto value = SGF.B.createLoadTake(Loc, Temporary->getManagedAddress());
+      Suffix->copyOrInitValueInto(SGF, Loc, value, /*isInit=*/true);
+    }
+    Suffix->finishInitialization(SGF);
+  }
+};
+
 /// InitializationForPattern - A visitor for traversing a pattern, generating
 /// SIL code to allocate the declared variables, and generating an
 /// Initialization representing the needed initializations.
@@ -1916,8 +1954,20 @@ struct InitializationForPattern
   // Bind a tuple pattern by aggregating the component variables into a
   // TupleInitialization.
   InitializationPtr visitTuplePattern(TuplePattern *P) {
-    TupleInitialization *init = new TupleInitialization(
-      cast<TupleType>(P->getType()->getCanonicalType()));
+    auto type = cast<TupleType>(P->getType()->getCanonicalType());
+    if (P->hasPackBinding()) {
+      auto *suffix = cast<NamedPattern>(P->getElements().back().getPattern());
+      if (!suffix->isSingletonPackBinding()) {
+        auto *init = new PackBindingInitialization(type, P);
+        for (auto &elt : P->getElements().drop_back())
+          init->SubInitializations.push_back(visit(elt.getPattern()));
+        init->addSuffix(SGF, visit(suffix),
+                        suffix->getType()->getCanonicalType());
+        return InitializationPtr(init);
+      }
+    }
+
+    auto *init = new TupleInitialization(type);
     for (auto &elt : P->getElements())
       init->SubInitializations.push_back(visit(elt.getPattern()));
     return InitializationPtr(init);

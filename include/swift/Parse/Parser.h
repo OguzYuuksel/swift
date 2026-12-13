@@ -1683,8 +1683,8 @@ public:
   //===--------------------------------------------------------------------===//
   // Pattern Parsing
 
-  ParserResult<Pattern> parseTypedPattern();
-  ParserResult<Pattern> parsePattern();
+  ParserResult<Pattern> parseTypedPattern(bool allowPackBinding = false);
+  ParserResult<Pattern> parsePattern(bool allowPackBinding = false);
   
   /// Parse a tuple pattern element.
   ///
@@ -1696,7 +1696,7 @@ public:
   /// \returns The tuple pattern element, if successful.
   std::pair<ParserStatus, std::optional<TuplePatternElt>>
   parsePatternTupleElement();
-  ParserResult<Pattern> parsePatternTuple();
+  ParserResult<Pattern> parsePatternTuple(bool allowPackBinding);
   
   ParserResult<Pattern>
   parseOptionalPatternTypeAnnotation(ParserResult<Pattern> P);

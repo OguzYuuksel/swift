@@ -4865,6 +4865,21 @@ VarDeclUsageChecker::~VarDeclUsageChecker() {
       if (isUsedInInactive(var))
         continue;
 
+      if (DC->getASTContext().LangOpts.hasFeature(Feature::PackDestructuring)) {
+        if (auto *name = var->getNamingPattern()) {
+          if (name->isPackBinding()) {
+            // Expanding an empty suffix leaves no references in the AST.
+            // For a nonempty suffix, avoid suggesting an invalid
+            // 'repeat each _' fix-it.
+            if (name->isSingletonPackBinding() ||
+                !var->getInterfaceType()->isVoid())
+              Diags.diagnose(var->getLoc(), diag::variable_never_used,
+                             var->getName(), unsigned(var->isLet()));
+            continue;
+          }
+        }
+      }
+
       if (isWrittenLet) {
         Diags.diagnose(var->getLoc(),
                        diag::immutable_value_never_used_but_assigned,

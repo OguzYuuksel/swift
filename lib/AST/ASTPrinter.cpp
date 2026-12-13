@@ -1792,6 +1792,8 @@ void PrintAST::printPattern(const Pattern *pattern) {
 
   case PatternKind::Named: {
     auto named = cast<NamedPattern>(pattern);
+    if (named->isPackBinding())
+      Printer << "repeat each ";
     auto decl = named->getDecl();
     recordDeclLoc(decl, [&]{
       // FIXME: This always returns true now, because of the FIXMEs listed in

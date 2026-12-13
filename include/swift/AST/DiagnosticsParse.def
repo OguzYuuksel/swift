@@ -1016,6 +1016,16 @@ NOTE(backticks_to_escape,none,
      "if this name is unavoidable, use backticks to escape it", ())
 ERROR(expected_rparen_tuple_pattern_list,none,
       "expected ')' at end of tuple pattern", ())
+ERROR(expected_pack_binding,none,
+      "expected 'each' followed by an identifier in a pack binding", ())
+ERROR(pack_binding_context,none,
+      "pack binding requires a direct 'let' declaration in a function or "
+      "at top level", ())
+ERROR(pack_binding_position,none,
+      "pack binding must be the last element of a tuple pattern with at least "
+      "one preceding element", ())
+ERROR(pack_binding_initializer,none,
+      "pack binding requires an initializer without a type annotation", ())
 ERROR(untyped_pattern_ellipsis,none,
       "'...' cannot be applied to a subpattern which is not explicitly typed", ())
 ERROR(no_default_arg_closure,none,

@@ -76,6 +76,11 @@ protected:
     NumElements : 32
   );
 
+  SWIFT_INLINE_BITFIELD(NamedPattern, Pattern, 1+1,
+    IsPackBinding : 1,
+    IsSingletonPackBinding : 1
+  );
+
   SWIFT_INLINE_BITFIELD(TypedPattern, Pattern, 1,
     IsPropagatedType : 1
   );
@@ -391,6 +396,10 @@ public:
   const TuplePatternElt &getElement(unsigned i) const {return getElements()[i];}
   TuplePatternElt &getElement(unsigned i) { return getElements()[i]; }
 
+  /// Whether the last element binds the remaining tuple elements.
+  bool hasPackBinding() const;
+  void setHasPackBinding();
+
   SourceLoc getLParenLoc() const { return LPLoc; }
   SourceLoc getRParenLoc() const { return RPLoc; }
   SourceRange getSourceRange() const;
@@ -417,6 +426,19 @@ public:
   }
 
   VarDecl *getDecl() const { return Var; }
+  bool isPackBinding() const { return Bits.NamedPattern.IsPackBinding; }
+  void setIsPackBinding() { Bits.NamedPattern.IsPackBinding = true; }
+
+  /// A one-element suffix is represented by the element itself. Its type
+  /// alone cannot distinguish a pack of one tuple from a pack of scalars.
+  bool isSingletonPackBinding() const {
+    return Bits.NamedPattern.IsSingletonPackBinding;
+  }
+  void setIsSingletonPackBinding(bool value) {
+    assert(isPackBinding());
+    Bits.NamedPattern.IsSingletonPackBinding = value;
+  }
+
   Identifier getBoundName() const;
   StringRef getNameStr() const { return Var->getNameStr(); }
 
@@ -427,6 +449,18 @@ public:
     return P->getKind() == PatternKind::Named;
   }
 };
+
+inline bool TuplePattern::hasPackBinding() const {
+  if (getNumElements() < 2)
+    return false;
+  auto *tail = dyn_cast<NamedPattern>(getElements().back().getPattern());
+  return tail && tail->isPackBinding();
+}
+
+inline void TuplePattern::setHasPackBinding() {
+  assert(getNumElements() >= 2);
+  cast<NamedPattern>(getElements().back().getPattern())->setIsPackBinding();
+}
 
 /// A pattern which matches an arbitrary value of a type, but does not
 /// bind a name to it.  This is spelled "_".

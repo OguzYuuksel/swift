@@ -6086,6 +6086,10 @@ NOTE(enum_element_pattern_assoc_values_remove,none,
      "remove associated values to make the pattern match", ())
 ERROR(tuple_pattern_length_mismatch,none,
       "tuple pattern has the wrong length for tuple type %0", (Type))
+ERROR(pack_binding_unknown_shape,none,
+      "cannot split a pack of unknown length in a tuple pattern", ())
+ERROR(pack_binding_requires_independent_initializer,none,
+      "pack binding requires an independently type-checked initializer", ())
 ERROR(tuple_pattern_label_mismatch,none,
       "tuple pattern element label %0 must be %1", (Identifier, Identifier))
 ERROR(missing_patterns_in_enum_associated_value_match,none,

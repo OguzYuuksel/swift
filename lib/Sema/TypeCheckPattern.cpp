@@ -903,6 +903,10 @@ Type PatternTypeRequest::evaluate(Evaluator &evaluator,
   // A tuple pattern propagates its tuple-ness out.
   case PatternKind::Tuple: {
     auto tuplePat = cast<TuplePattern>(P);
+    // The written pattern arity does not constrain the initializer.
+    if (tuplePat->hasPackBinding())
+      return PlaceholderType::get(Context, /*repr*/ nullptr);
+
     bool hadError = false;
     SmallVector<TupleTypeElt, 8> typeElts;
 
@@ -1291,7 +1295,7 @@ Pattern *TypeChecker::coercePatternToType(
       // synchronous function in an async context. As a policy choice, don't
       // diagnose an inferred Void type (or optional thereof) on such bindings
       // as potentially unexpected.
-      shouldRequireType = !var->isAsyncLet();
+      shouldRequireType = !var->isAsyncLet() && !NP->isPackBinding();
     } else if (auto MTT = diagTy->getAs<AnyMetatypeType>()) {
       if (MTT->getInstanceType()->isAnyObject())
         shouldRequireType = true;
@@ -1369,8 +1373,22 @@ Pattern *TypeChecker::coercePatternToType(
       hadError = true;
     }
 
-    // The number of elements must match exactly.
-    if (!hadError && tupleTy->getNumElements() != TP->getNumElements()) {
+    // A trailing pack binding can consume an empty suffix, but every
+    // preceding pattern needs a statically known scalar field. An abstract
+    // expansion can be empty, so never peel a scalar from it.
+    bool hasPack = TP->hasPackBinding();
+    unsigned required = TP->getNumElements() - unsigned(hasPack);
+    if (!hadError && hasPack &&
+        llvm::any_of(tupleTy->getElements().take_front(required),
+                     [](const TupleTypeElt &field) {
+                       return field.getType()->is<PackExpansionType>();
+                     })) {
+      diags.diagnose(TP->getStartLoc(), diag::pack_binding_unknown_shape);
+      hadError = true;
+    }
+
+    if (!hadError && (tupleTy->getNumElements() < required ||
+                      (!hasPack && tupleTy->getNumElements() != required))) {
       if (canDecayToParen)
         return decayToParen();
       
@@ -1386,10 +1404,21 @@ Pattern *TypeChecker::coercePatternToType(
       TuplePatternElt &elt = TP->getElement(i);
 
       Type CoercionType;
-      if (hadError)
+      if (hadError) {
         CoercionType = ErrorType::get(Context);
-      else
+      } else if (hasPack && i == required) {
+        auto suffix = tupleTy->getElements().drop_front(required);
+        bool singleton = suffix.size() == 1 &&
+                         !suffix.front().getType()->is<PackExpansionType>();
+        cast<NamedPattern>(elt.getPattern())
+            ->setIsSingletonPackBinding(singleton);
+        if (singleton)
+          CoercionType = suffix.front().getType();
+        else
+          CoercionType = TupleType::get(suffix, Context);
+      } else {
         CoercionType = tupleTy->getElement(i).getType();
+      }
       
       // If the tuple pattern had a label for the tuple element, it must match
       // the label for the tuple type being matched.

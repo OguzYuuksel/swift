@@ -1022,8 +1022,8 @@ ParserStatus Parser::parseEffectsSpecifiers(SourceLoc existingArrowLoc,
 ///
 ///  typed-pattern ::= pattern (':' type)?
 ///
-ParserResult<Pattern> Parser::parseTypedPattern() {
-  auto result = parsePattern();
+ParserResult<Pattern> Parser::parseTypedPattern(bool allowPackBinding) {
+  auto result = parsePattern(allowPackBinding);
   
   // Now parse an optional type annotation.
   if (Tok.is(tok::colon)) {
@@ -1081,12 +1081,12 @@ ParserResult<Pattern> Parser::parseTypedPattern() {
 ///   pattern ::= 'var' pattern
 ///   pattern ::= 'let' pattern
 ///
-ParserResult<Pattern> Parser::parsePattern() {
+ParserResult<Pattern> Parser::parsePattern(bool allowPackBinding) {
   auto introducer =
       InBindingPattern.getIntroducer().value_or(VarDecl::Introducer::Let);
   switch (Tok.getKind()) {
   case tok::l_paren:
-    return parsePatternTuple();
+    return parsePatternTuple(allowPackBinding);
 
   case tok::kw__: {
     // Normally, '_' is invalid in type context for patterns, but they show up
@@ -1229,18 +1229,43 @@ Parser::parsePatternTupleElement() {
 ///   pattern-tuple:
 ///     '(' pattern-tuple-body? ')'
 ///   pattern-tuple-body:
-///     pattern-tuple-element (',' pattern-tuple-body)*
-ParserResult<Pattern> Parser::parsePatternTuple() {
+///     pattern-tuple-element (',' pattern-tuple-element)*
+///       (',' 'repeat' 'each' identifier)?
+ParserResult<Pattern> Parser::parsePatternTuple(bool allowPackBinding) {
   StructureMarkerRAII ParsingPatternTuple(*this, Tok);
   SourceLoc LPLoc = consumeToken(tok::l_paren);
   SourceLoc RPLoc;
 
   // Parse all the elements.
   SmallVector<TuplePatternElt, 8> elts;
+  std::optional<unsigned> packIndex;
   ParserStatus ListStatus = parseList(
       tok::r_paren, LPLoc, RPLoc,
       /*AllowSepAfterLast=*/true, diag::expected_rparen_tuple_pattern_list,
       [&]() -> ParserStatus {
+        if (Tok.is(tok::kw_repeat) &&
+            Context.LangOpts.hasFeature(Feature::PackDestructuring)) {
+          consumeToken(tok::kw_repeat);
+          if (!Tok.isContextualKeyword("each") ||
+              !peekToken().isAny(tok::identifier, tok::code_complete)) {
+            diagnose(Tok, diag::expected_pack_binding);
+            return makeParserError();
+          }
+          TokReceiver->registerTokenKindChange(Tok.getLoc(),
+                                               tok::contextual_keyword);
+          consumeToken();
+          auto binding = parsePattern();
+          if (binding.isParseErrorOrHasCompletion())
+            return binding;
+
+          // Remember the first binding so that a second one also violates
+          // the requirement that the pack be last.
+          if (!packIndex)
+            packIndex = elts.size();
+          elts.emplace_back(binding.get());
+          return makeParserSuccess();
+        }
+
         // Parse the pattern tuple element.
         ParserStatus EltStatus;
         std::optional<TuplePatternElt> elt;
@@ -1255,9 +1280,19 @@ ParserResult<Pattern> Parser::parsePatternTuple() {
         return makeParserSuccess();
       });
 
-  return makeParserResult(
-           ListStatus,
-           TuplePattern::createSimple(Context, LPLoc, elts, RPLoc));
+  auto *pattern = TuplePattern::createSimple(Context, LPLoc, elts, RPLoc);
+  if (packIndex && !ListStatus.isErrorOrHasCompletion()) {
+    auto loc = elts[*packIndex].getPattern()->getLoc();
+    if (!allowPackBinding)
+      diagnose(loc, diag::pack_binding_context);
+    else if (*packIndex == 0 || *packIndex + 1 != elts.size())
+      diagnose(loc, diag::pack_binding_position);
+    else if (Tok.isNot(tok::equal))
+      diagnose(loc, diag::pack_binding_initializer);
+    else
+      cast<TuplePattern>(pattern)->setHasPackBinding();
+  }
+  return makeParserResult(ListStatus, pattern);
 }
 
 /// Parse an optional type annotation on a pattern.

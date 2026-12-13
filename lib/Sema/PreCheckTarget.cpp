@@ -1677,7 +1677,23 @@ public:
   }
 
   PreWalkAction walkToDeclPre(Decl *D) override {
-    return Action::VisitChildrenIf(isa<PatternBindingDecl>(D));
+    auto *binding = dyn_cast<PatternBindingDecl>(D);
+    if (!binding)
+      return Action::SkipNode();
+    // A binding visited *inside* an expression (e.g. a result builder)
+    // cannot first infer the initializer independently of subsequent uses.
+    if (Ctx.LangOpts.hasFeature(Feature::PackDestructuring)) {
+      for (auto index : range(binding->getNumPatternEntries())) {
+        auto *tuple = dyn_cast<TuplePattern>(binding->getPattern(index));
+        if (tuple && tuple->hasPackBinding()) {
+          Ctx.Diags.diagnose(
+              tuple->getLoc(),
+              diag::pack_binding_requires_independent_initializer);
+          return Action::Stop();
+        }
+      }
+    }
+    return Action::Continue();
   }
 
   PostWalkAction walkToDeclPost(Decl *D) override {

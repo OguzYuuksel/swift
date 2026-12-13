@@ -2361,6 +2361,12 @@ namespace {
       case PatternKind::Tuple: {
         auto tuplePat = cast<TuplePattern>(pattern);
 
+        // Infer the initializer before grouping its suffix. The individual
+        // bindings get their types from coercePatternToType in CSApply.
+        if (tuplePat->hasPackBinding())
+          return setType(CS.createTypeVariable(CS.getConstraintLocator(locator),
+                                               TVO_CanBindToNoEscape));
+
         SmallVector<TupleTypeElt, 4> tupleTypeElts;
         tupleTypeElts.reserve(tuplePat->getNumElements());
         for (unsigned i = 0, e = tuplePat->getNumElements(); i != e; ++i) {
