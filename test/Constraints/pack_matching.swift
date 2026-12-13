@@ -45,31 +45,62 @@ func incomplete(_ value: (Bool, Int, Int)) {
 
 func switchExpr(_ tuple: (Int, String, Bool)) -> String {
   return switch tuple {
-  case let (_, repeat each rest): // expected-error {{pack binding requires an independently type-checked subject}}
+  case let (_, repeat each rest):
     rest.0
   }
 }
 
 func conditionalExpr(_ tuple: (Int, String, Bool)?) -> String {
-  return if let (_, repeat each rest) = tuple { // expected-error {{pack binding requires an independently type-checked subject}}
+  return if let (_, repeat each rest) = tuple {
     rest.0
   } else {
     "nil"
   }
 }
 
-func unknownConditional<each T>(_ values: repeat each T) {
-  guard let (head, repeat each tail) = (repeat each values) else {
-    // expected-error@-1 {{cannot split a pack of unknown length in a tuple pattern}}
-    return
+func unknownSwitchExpr<each T>(_ values: repeat each T) -> Int {
+  return switch (repeat each values) {
+  case let (_, repeat each rest): // expected-error {{cannot split a pack of unknown length in a tuple pattern}}
+    0
   }
-  print(head, tail)
+}
+
+func scalarConditionalExpr(_ value: Int?) -> Int {
+  return if let (_, repeat each rest) = value {
+    // expected-error@-1 {{tuple pattern cannot match values of the non-tuple type 'Int'}}
+    1
+  } else {
+    0
+  }
+}
+
+func differentAritiesExpr(_ value: Payload) -> String {
+  return switch value {
+  case let .a(_, repeat each tail),
+       let .b(_, repeat each tail): // expected-error {{pattern variable 'tail' must bind the same number of elements in each case pattern}}
+    tail.0
+  }
+}
+
+func missingCase(_ value: (Int, Bool)) -> String {
+  return switch value {
+  case let .success(head, repeat each rest): // expected-error {{value of tuple type '(Int, Bool)' has no member 'success'}}
+    "success"
+  default:
+    "other"
+  }
+}
+
+func unknownConditional<each T>(_ values: repeat each T) {
+  if let (head, repeat each tail) = (repeat each values) {
+    // expected-error@-1 {{cannot split a pack of unknown length in a tuple pattern}}
+    print(head, tail)
+  }
 }
 
 func closure(_ tuple: (Int, String, Bool)?) {
   let body: () -> String = {
     guard let (_, repeat each rest) = tuple else {
-      // expected-error@-1 {{pack binding requires an independently type-checked subject}}
       return "nil"
     }
     return rest.0
@@ -79,6 +110,14 @@ func closure(_ tuple: (Int, String, Bool)?) {
 
 enum Wrapper: ~Copyable {
   case wrapped((Int, String, Bool))
+}
+
+func consumeWrapperExpr(_ value: consuming Wrapper) -> String {
+  return switch consume value {
+  case let .wrapped((_, repeat each tail)):
+    // expected-error@-1 {{a switch pack binding requires a 'Copyable' subject}}
+    tail.0
+  }
 }
 
 func consumeWrapper(_ value: consuming Wrapper) {

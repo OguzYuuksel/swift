@@ -17,8 +17,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "MiscDiagnostics.h"
-#include "TypeChecker.h"
+#include "TuplePackBinding.h"
 #include "TypeCheckAvailability.h"
+#include "TypeChecker.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Sema/ConstraintSystem.h"
 #include "swift/Sema/IDETypeChecking.h"
@@ -657,19 +658,17 @@ private:
       return;
     }
 
-    // Keep track of this binding entry.
-    cs.setTargetFor({patternBinding, index}, *target);
-
-    if (isPlaceholderVar(patternBinding))
-      return;
-
-    if (cs.generateConstraints(*target)) {
-      hadError = true;
-      return;
+    if (!isPlaceholderVar(patternBinding)) {
+      if (cs.generateConstraints(*target)) {
+        hadError = true;
+        return;
+      }
+      setPropertyWrapperAuxiliaryTypes(*target);
     }
 
-    // Set the types of any auxiliary property wrapper vars.
-    setPropertyWrapperAuxiliaryTypes(*target);
+    // Constraint generation may replace the initializer, for example when
+    // expanding a tuple binding from a previous statement.
+    cs.setTargetFor({patternBinding, index}, *target);
   }
 
   void visitDecl(Decl *decl) {
@@ -862,20 +861,9 @@ private:
 
   void visitSwitchStmt(SwitchStmt *switchStmt) {
     SmallVector<ElementInfo, 4> elements;
-    {
-      auto *subjectExpr = switchStmt->getSubjectExpr();
-      {
-        elements.push_back(makeElement(subjectExpr, locator));
-
-        SyntacticElementTarget target(subjectExpr, context.getAsDeclContext(),
-                                      CTP_Unused, Type());
-
-        cs.setTargetFor(switchStmt, target);
-      }
-
-      for (auto &CS : switchStmt->getCases())
-        elements.push_back(makeElement(CS, locator));
-    }
+    elements.push_back(makeElement(switchStmt->getSubjectExpr(), locator));
+    for (auto *caseStmt : switchStmt->getCases())
+      elements.push_back(makeElement(caseStmt, locator));
 
     createConjunction(elements, locator);
   }
@@ -1807,7 +1795,8 @@ private:
     ConstraintSystem &cs = solution.getConstraintSystem();
 
     // Rewrite the switch subject.
-    auto subjectTarget = rewriter.rewriteTarget(*cs.getTargetFor(switchStmt));
+    auto subjectTarget =
+        rewriter.rewriteTarget(*cs.getTargetFor(switchStmt->getSubjectExpr()));
     if (subjectTarget) {
       switchStmt->setSubjectExpr(subjectTarget->getAsExpr());
     } else {
@@ -1857,14 +1846,21 @@ private:
 
   void visitCaseStmtPreamble(CaseStmt *caseStmt) {
     // Translate the patterns and guard expressions for each case label item.
+    auto *dc = context.getAsDeclContext();
     for (auto &caseItem : caseStmt->getMutableCaseLabelItems()) {
-      SyntacticElementTarget caseTarget(&caseItem, context.getAsDeclContext());
+      SyntacticElementTarget caseTarget(&caseItem, dc);
       if (!rewriter.rewriteTarget(caseTarget)) {
         hadError = true;
+      } else if (dc->getASTContext().LangOpts.hasFeature(
+                     Feature::PackDestructuring)) {
+        auto *pattern = caseItem.getPattern();
+        pattern->forEachVariable([&](VarDecl *var) {
+          hadError |= diagnoseCasePackBinding(var, pattern->getType());
+        });
       }
     }
 
-    diagnoseCaseVarMutabilityMismatch(context.getAsDeclContext(), caseStmt);
+    diagnoseCaseVarMutabilityMismatch(dc, caseStmt);
 
     for (auto *expected : caseStmt->getCaseBodyVariables()) {
       assert(expected->hasName());

@@ -9129,6 +9129,14 @@ namespace {
     }
 
     PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
+      // Use the nested tuple expansion selected by constraint solving.
+      if (Parent.getAsExpr() && isa<CallExpr, TupleExpr, ParenExpr>(expr) &&
+          Rewriter.cs.getASTContext().LangOpts.hasFeature(
+              Feature::PackDestructuring)) {
+        if (auto target = getSolution().getTargetFor(expr))
+          expr = target->getAsExpr();
+      }
+
       // For closures, update the parameter types and check the body.
       if (auto closure = dyn_cast<ClosureExpr>(expr)) {
         if (rewriteFunction(closure))

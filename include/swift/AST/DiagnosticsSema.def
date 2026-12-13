@@ -6098,10 +6098,6 @@ ERROR(pack_binding_case_copyable,none,
 ERROR(pack_binding_case_shape,none,
       "pattern variable %0 must bind the same number of elements in "
       "each case pattern", (Identifier))
-ERROR(pack_binding_requires_independent_subject,none,
-      "pack binding requires an independently type-checked subject", ())
-ERROR(pack_binding_requires_independent_initializer,none,
-      "pack binding requires an independently type-checked initializer", ())
 ERROR(tuple_pattern_label_mismatch,none,
       "tuple pattern element label %0 must be %1", (Identifier, Identifier))
 ERROR(missing_patterns_in_enum_associated_value_match,none,

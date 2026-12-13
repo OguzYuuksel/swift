@@ -12316,6 +12316,39 @@ ConstraintSystem::simplifyOneWayConstraint(
     return SolutionKind::Solved;
   }
 
+  // A tuple pattern with a trailing pack projects its bindings only once
+  // the subject's type is known. A singleton suffix retains its element type.
+  if (auto *tuple = getAsPattern<TuplePattern>(locator.getAnchor())) {
+    if (tuple->hasPackBinding() &&
+        locator.endsWith<LocatorPathElt::TupleElement>()) {
+      auto index =
+          locator.last()->castTo<LocatorPathElt::TupleElement>().getIndex();
+      auto prefix = tuple->getNumElements() - 1;
+      auto *subject = secondSimplified->getAs<TupleType>();
+      if (!subject || subject->getNumElements() < prefix ||
+          (index < prefix &&
+           subject->getElement(index).getType()->is<PackExpansionType>())) {
+        auto *loc = getConstraintLocator(tuple);
+        if (!shouldAttemptFixes() ||
+            (!hasFixFor(loc) &&
+             recordFix(AllowInvalidPackExpansion::create(*this, loc))))
+          return SolutionKind::Error;
+        recordAnyTypeVarAsPotentialHole(first);
+        return SolutionKind::Solved;
+      }
+      if (index < prefix) {
+        secondSimplified = subject->getElement(index).getType();
+      } else {
+        auto suffix = subject->getElements().drop_front(prefix);
+        if (suffix.size() == 1 &&
+            !suffix.front().getType()->is<PackExpansionType>())
+          secondSimplified = suffix.front().getType();
+        else
+          secondSimplified = TupleType::get(suffix, getASTContext());
+      }
+    }
+  }
+
   // Translate this constraint into an equality or bind-parameter constraint,
   // as appropriate.
   ASSERT(kind == ConstraintKind::OneWayEqual);

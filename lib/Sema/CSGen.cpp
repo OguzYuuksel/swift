@@ -13,6 +13,7 @@
 // This file implements constraint generation for the type checker.
 //
 //===----------------------------------------------------------------------===//
+#include "TuplePackBinding.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckDecl.h"
 #include "TypeCheckMacros.h"
@@ -678,6 +679,8 @@ namespace {
     virtual ~ConstraintGenerator() = default;
 
     ConstraintSystem &getConstraintSystem() const { return CS; }
+
+    DeclContext *getDeclContext() const { return CurDC; }
 
     void pushPackExpansionExpr(PackExpansionExpr *expr) {
       OuterExpansions.push_back(expr);
@@ -2368,11 +2371,25 @@ namespace {
       case PatternKind::Tuple: {
         auto tuplePat = cast<TuplePattern>(pattern);
 
-        // Infer the initializer before grouping its suffix. The individual
-        // bindings get their types from coercePatternToType in CSApply.
-        if (tuplePat->hasPackBinding())
-          return setType(CS.createTypeVariable(CS.getConstraintLocator(locator),
-                                               TVO_CanBindToNoEscape));
+        if (tuplePat->hasPackBinding()) {
+          // Infer the subject before grouping its suffix. When the body is
+          // checked in the same constraint system it needs the bindings
+          // before coercePatternToType runs during solution application.
+          auto *subject =
+              CS.createTypeVariable(CS.getConstraintLocator(locator),
+                                    TVO_CanBindToNoEscape | TVO_CanBindToHole);
+          if (CS.solverState) {
+            for (auto i : indices(tuplePat->getElements())) {
+              auto *element = tuplePat->getElement(i).getPattern();
+              auto *loc = CS.getConstraintLocator(
+                  tuplePat, LocatorPathElt::TupleElement(i));
+              auto type = getTypeForPattern(element, loc,
+                                            /*bindPatternVarsOneWay=*/false);
+              CS.addConstraint(ConstraintKind::OneWayEqual, type, subject, loc);
+            }
+          }
+          return setType(subject);
+        }
 
         SmallVector<TupleTypeElt, 4> tupleTypeElts;
         tupleTypeElts.reserve(tuplePat->getNumElements());
@@ -3751,6 +3768,25 @@ namespace {
         return Action::SkipNode(expr);
       }
 
+      if (CS.solverState &&
+          CS.getASTContext().LangOpts.hasFeature(Feature::PackDestructuring)) {
+        auto *expanded = expandTupleBindings(CS, expr);
+        if (expanded != expr && Parent.getAsExpr()) {
+          // A nested expansion belongs to this solver path. Leave the parent
+          // unchanged until solution application selects a particular shape.
+          ConstraintWalker nested(CG);
+          auto *result = expanded->walk(nested);
+          if (!result)
+            return Action::Stop();
+          CS.setType(expr, CS.getType(result));
+          SyntacticElementTarget target(result, CG.getDeclContext(), CTP_Unused,
+                                        Type());
+          CS.setTargetFor(expr, target);
+          return Action::SkipNode(expr);
+        }
+        expr = expanded;
+      }
+
       // Note that the subexpression of a #selector expression is
       // unevaluated.
       if (auto sel = dyn_cast<ObjCSelectorExpr>(expr)) {
@@ -4280,7 +4316,14 @@ bool ConstraintSystem::generateConstraints(
 
 Expr *ConstraintSystem::generateConstraints(Expr *expr, DeclContext *dc) {
   InputExprs.insert(expr);
-  return generateConstraintsFor(*this, expr, dc);
+  auto *result = generateConstraintsFor(*this, expr, dc);
+  // The target holds the rewritten tuple, while a return or branch still
+  // refers to the original expression until solution application.
+  if (result && result != expr && isa<CallExpr, TupleExpr, ParenExpr>(expr) &&
+      !hasType(expr) &&
+      getASTContext().LangOpts.hasFeature(Feature::PackDestructuring))
+    setType(expr, getType(result));
+  return result;
 }
 
 Type ConstraintSystem::generateConstraints(

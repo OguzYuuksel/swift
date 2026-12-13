@@ -35,8 +35,7 @@ enum Builder {
 
 @Builder func builder() -> Int {
   let (first, repeat each rest) = (1, 2, 3)
-  // expected-error@-1 {{pack binding requires an independently type-checked initializer}}
-  first
+  first + rest.1
 }
 
 func labels() {

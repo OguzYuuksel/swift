@@ -16,9 +16,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "TypeChecker.h"
+#include "TuplePackBinding.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckType.h"
+#include "TypeChecker.h"
 #include "TypoCorrection.h"
 #include "swift/AST/ASTVisitor.h"
 #include "swift/AST/ASTWalker.h"
@@ -38,6 +39,7 @@
 #include "swift/Parse/Confusables.h"
 #include "swift/Parse/Lexer.h"
 #include "swift/Sema/ConstraintSystem.h"
+#include "swift/Sema/TypeVariableType.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include <limits>
@@ -1254,15 +1256,17 @@ static void resolveTupleExpansion(PackExpansionExpr *expansion,
 /// solver can bind scalar parameters, infer packs and rank overloads. Only
 /// project immutable storage: duplicating a call or getter would evaluate it
 /// multiple times. Leave abstract packs to the normal pack expansion rules.
-static bool splitTupleExpansion(DeclContext *dc, Expr *expr,
-                                SmallVectorImpl<Expr *> &elements) {
+static bool splitTupleExpansion(DeclContext *dc, ConstraintSystem *cs,
+                                Expr *expr, SmallVectorImpl<Expr *> &elements) {
   auto *expansion = dyn_cast<PackExpansionExpr>(expr);
-  if (!expansion)
+  if (!expansion || expansion->isImplicit())
     return false;
   auto *each = dyn_cast<PackElementExpr>(expansion->getPatternExpr());
   if (!each)
     return false;
   if (auto *tuple = dyn_cast<TupleExpr>(each->getPackRefExpr())) {
+    if (cs)
+      return false;
     llvm::append_range(elements, tuple->getElements());
     return true;
   }
@@ -1277,7 +1281,36 @@ static bool splitTupleExpansion(DeclContext *dc, Expr *expr,
   // Don't request a type for an untyped closure parameter or local binding
   // whose type is being inferred by the surrounding constraint system.
   NamedPattern *name = nullptr;
-  if (isa<ParamDecl>(var)) {
+  Type type;
+  if (cs) {
+    auto *binding = var->getCanonicalVarDecl();
+    if (!cs->hasType(binding))
+      return false;
+    auto *tv = cs->getType(binding)->getAs<TypeVariableType>();
+    if (!tv || !tv->getImpl().getLocator())
+      return false;
+    auto *pattern =
+        getAsPattern<TuplePattern>(tv->getImpl().getLocator()->getAnchor());
+    if (!pattern || !pattern->hasPackBinding() || !cs->hasType(pattern))
+      return false;
+    auto *tail = cast<NamedPattern>(pattern->getElements().back().getPattern());
+    if (tail->getDecl() != binding)
+      return false;
+    auto subject = cs->simplifyType(cs->getType(pattern));
+    auto *tuple = subject->getAs<TupleType>();
+    auto prefix = pattern->getNumElements() - 1;
+    if (!tuple || subject->hasTypeVariable() || subject->hasError() ||
+        tuple->getNumElements() < prefix)
+      return false;
+    auto suffix = tuple->getElements().drop_front(prefix);
+    if (suffix.size() == 1 &&
+        !suffix.front().getType()->is<PackExpansionType>()) {
+      elements.push_back(ref);
+      return true;
+    }
+    name = tail;
+    type = TupleType::get(suffix, dc->getASTContext());
+  } else if (isa<ParamDecl>(var)) {
     if (!var->hasInterfaceType())
       return false;
   } else if (isa_and_nonnull<CaseStmt, LabeledConditionalStmt>(
@@ -1300,7 +1333,7 @@ static bool splitTupleExpansion(DeclContext *dc, Expr *expr,
       return false;
     name = var->getNamingPattern();
   }
-  if (name && name->isSingletonPackBinding()) {
+  if (!cs && name && name->isSingletonPackBinding()) {
     elements.push_back(ref);
     return true;
   }
@@ -1308,7 +1341,8 @@ static bool splitTupleExpansion(DeclContext *dc, Expr *expr,
   // A local generic function can capture a tuple from an outer function.
   // Project its fields in the generic environment of the use site.
   auto &ctx = dc->getASTContext();
-  auto type = dc->mapTypeIntoEnvironment(var->getInterfaceType());
+  if (!cs)
+    type = dc->mapTypeIntoEnvironment(var->getInterfaceType());
   if (!type || type->hasError() || type->hasTypeVariable())
     return false;
   auto *tuple = type->getAs<TupleType>();
@@ -1356,12 +1390,13 @@ static bool splitTupleExpansion(DeclContext *dc, Expr *expr,
   return true;
 }
 
-static void splitTupleArguments(DeclContext *dc, CallExpr *call) {
+static CallExpr *splitTupleArguments(DeclContext *dc, CallExpr *call,
+                                     ConstraintSystem *cs = nullptr) {
   auto *args = call->getArgs();
   if (args->getOriginalArgs() != args || args->isImplicit() ||
       llvm::none_of(args->getArgExprs(),
                     [](Expr *arg) { return isa<PackExpansionExpr>(arg); }))
-    return;
+    return call;
 
   auto &ctx = dc->getASTContext();
   SmallVector<Argument, 8> result;
@@ -1372,7 +1407,8 @@ static void splitTupleArguments(DeclContext *dc, CallExpr *call) {
       firstTrailing = result.size();
     auto arg = args->get(index);
     SmallVector<Expr *, 4> elements;
-    if (arg.hasLabel() || !splitTupleExpansion(dc, arg.getExpr(), elements)) {
+    if (arg.hasLabel() ||
+        !splitTupleExpansion(dc, cs, arg.getExpr(), elements)) {
       result.push_back(arg);
       continue;
     }
@@ -1380,20 +1416,27 @@ static void splitTupleArguments(DeclContext *dc, CallExpr *call) {
     // ArgumentList stores its size in 16 bits.
     if (result.size() + elements.size() + (args->size() - index - 1) >
         std::numeric_limits<uint16_t>::max())
-      return;
+      return call;
     for (auto *element : elements)
       result.push_back(Argument::unlabeled(element));
     changed = true;
   }
-  if (changed)
-    call->setArgs(ArgumentList::createParsed(ctx, args->getLParenLoc(), result,
-                                             args->getRParenLoc(),
-                                             firstTrailing));
+  if (!changed)
+    return call;
+  auto *expanded = ArgumentList::createParsed(
+      ctx, args->getLParenLoc(), result, args->getRParenLoc(), firstTrailing);
+  // An overload can change a closure parameter's tuple arity. Keep the
+  // original argument list available to subsequent solver attempts.
+  if (cs)
+    return CallExpr::create(ctx, call->getFn(), expanded, call->isImplicit());
+  call->setArgs(expanded);
+  return call;
 }
 
 /// Reconstitute a tuple such as `(head, repeat each tail)`. Singleton
 /// tuples collapse to a parenthesized expression as usual.
-static Expr *splitTupleElements(DeclContext *dc, Expr *expr) {
+static Expr *splitTupleElements(DeclContext *dc, Expr *expr,
+                                ConstraintSystem *cs = nullptr) {
   auto &ctx = dc->getASTContext();
   auto *tuple = dyn_cast<TupleExpr>(expr);
   auto *paren = dyn_cast<ParenExpr>(expr);
@@ -1411,7 +1454,7 @@ static Expr *splitTupleElements(DeclContext *dc, Expr *expr) {
   for (auto i : range(tuple ? tuple->getNumElements() : 1u)) {
     auto *element = tuple ? tuple->getElement(i) : paren->getSubExpr();
     auto name = tuple ? tuple->getElementName(i) : Identifier();
-    if (name.empty() && splitTupleExpansion(dc, element, elements)) {
+    if (name.empty() && splitTupleExpansion(dc, cs, element, elements)) {
       names.resize(elements.size());
       nameLocs.resize(elements.size());
       changed = true;
@@ -1873,57 +1916,7 @@ public:
     return Action::Continue(expr);
   }
 
-  /// A switch expression, closure or result builder infers the types of its
-  /// bindings together with the body. A pack binding needs the subject's
-  /// type first. Look through unresolved patterns without resolving them
-  /// ahead of constraint generation.
-  bool diagnoseDependentPackBinding(Pattern *pattern) {
-    struct Finder : ASTWalker {
-      SourceLoc loc;
-
-      PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
-        if (auto *expansion = dyn_cast<PackExpansionExpr>(expr)) {
-          auto *each = dyn_cast<PackElementExpr>(expansion->getPatternExpr());
-          if (each && isa<UnresolvedPatternExpr>(each->getPackRefExpr())) {
-            loc = expansion->getLoc();
-            return Action::Stop();
-          }
-        }
-        return Action::VisitNodeIf(!isa<ClosureExpr>(expr), expr);
-      }
-
-      PreWalkResult<Pattern *> walkToPatternPre(Pattern *pat) override {
-        if (auto *name = dyn_cast<NamedPattern>(pat)) {
-          if (name->isPackBinding()) {
-            loc = name->getLoc();
-            return Action::Stop();
-          }
-        }
-        return Action::Continue(pat);
-      }
-    } finder;
-
-    pattern->walk(finder);
-    if (!finder.loc)
-      return false;
-    Ctx.Diags.diagnose(finder.loc,
-                       diag::pack_binding_requires_independent_subject);
-    return true;
-  }
-
   PreWalkResult<Stmt *> walkToStmtPre(Stmt *stmt) override {
-    if (Ctx.LangOpts.hasFeature(Feature::PackDestructuring)) {
-      if (auto *caseStmt = dyn_cast<CaseStmt>(stmt)) {
-        for (auto &item : caseStmt->getMutableCaseLabelItems())
-          if (diagnoseDependentPackBinding(item.getPattern()))
-            return Action::Stop();
-      } else if (auto *conditional = dyn_cast<LabeledConditionalStmt>(stmt)) {
-        for (auto &condition : conditional->getCond())
-          if (auto *pattern = condition.getPatternOrNull())
-            if (diagnoseDependentPackBinding(pattern))
-              return Action::Stop();
-      }
-    }
     if (auto *RS = dyn_cast<ReturnStmt>(stmt)) {
       // Pre-check a return statement, which includes potentially turning it
       // into a FailStmt.
@@ -1944,22 +1937,8 @@ public:
   }
 
   PreWalkAction walkToDeclPre(Decl *D) override {
-    auto *binding = dyn_cast<PatternBindingDecl>(D);
-    if (!binding)
+    if (!isa<PatternBindingDecl>(D))
       return Action::SkipNode();
-    // A binding visited *inside* an expression (e.g. a result builder)
-    // cannot first infer the initializer independently of subsequent uses.
-    if (Ctx.LangOpts.hasFeature(Feature::PackDestructuring)) {
-      for (auto index : range(binding->getNumPatternEntries())) {
-        auto *tuple = dyn_cast<TuplePattern>(binding->getPattern(index));
-        if (tuple && tuple->hasPackBinding()) {
-          Ctx.Diags.diagnose(
-              tuple->getLoc(),
-              diag::pack_binding_requires_independent_initializer);
-          return Action::Stop();
-        }
-      }
-    }
     return Action::Continue();
   }
 
@@ -1987,6 +1966,14 @@ public:
   }
 };
 } // end anonymous namespace
+
+Expr *constraints::expandTupleBindings(ConstraintSystem &cs, Expr *expr) {
+  if (auto *call = dyn_cast<CallExpr>(expr))
+    return splitTupleArguments(cs.DC, call, &cs);
+  if (isa<TupleExpr, ParenExpr>(expr))
+    return splitTupleElements(cs.DC, expr, &cs);
+  return expr;
+}
 
 /// Perform prechecking of a ClosureExpr before we dive into it.  This returns
 /// true when we want the body to be considered part of this larger expression.

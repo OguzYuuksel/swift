@@ -4,6 +4,10 @@
 func patterns() {
   let (first, repeat each rest) = (1, "two", true)
   let (_, _, repeat each tail,) = (1, 2)
+  let project = { (value: (Int, String, Bool)) in
+    let (_, repeat each rest) = value
+    return rest
+  }
 
   let (repeat each all) = (1, 2)
   // expected-error@-1 {{pack binding must be the last element of a tuple pattern with at least one preceding element}}

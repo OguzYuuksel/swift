@@ -102,7 +102,7 @@ extension ASTGenVisitor {
        let decl = binding.parent?.parent?.as(VariableDeclSyntax.self),
        decl.bindingSpecifier.keywordKind == .let,
        !decl.modifiers.contains(where: { $0.name.keywordKind == .async }),
-       declContext.isModuleScopeContext || (declContext.isLocalContext && !declContext.isClosureExpr) {
+       declContext.isModuleScopeContext || declContext.isLocalContext {
       if tuple.elements.count < 2 || element.id != tuple.elements.last?.id {
         self.diagnose(.packBindingPosition, at: name)
       } else if binding.typeAnnotation != nil || binding.initializer == nil {

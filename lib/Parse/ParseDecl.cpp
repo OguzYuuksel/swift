@@ -9590,12 +9590,10 @@ Parser::parseDeclVar(ParseDeclOptions Flags,
       llvm::SaveAndRestore<bool> AsyncAttr(InPatternWithAsyncAttribute,
                                            hasAsyncAttr);
 
-      // Only direct 'let' bindings checked independently of a surrounding
-      // expression can infer their pack from the initializer.
+      // Only local and top-level let declarations can bind a tuple suffix.
       bool allowPackBinding = newBindingContext.isLet() && !hasAsyncAttr &&
                               !DisallowInit &&
-                              (isa<AbstractFunctionDecl>(BindingContext) ||
-                               isa<TopLevelCodeDecl>(BindingContext) ||
+                              (BindingContext->isLocalContext() ||
                                BindingContext->isModuleScopeContext());
       auto patternRes = parseTypedPattern(allowPackBinding);
       if (patternRes.hasCodeCompletion())

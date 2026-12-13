@@ -15,12 +15,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "MiscDiagnostics.h"
+#include "TuplePackBinding.h"
 #include "TypeCheckAvailability.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckDistributed.h"
 #include "TypeCheckType.h"
-#include "TypeChecker.h"
 #include "TypeCheckUnsafe.h"
+#include "TypeChecker.h"
 #include "swift/AST/ASTPrinter.h"
 #include "swift/AST/ASTScope.h"
 #include "swift/AST/ASTVisitor.h"
@@ -1270,6 +1271,31 @@ static bool haveMatchingPackBindings(VarDecl *first, VarDecl *second) {
          lhs->isSingletonPackBinding() == rhs->isSingletonPackBinding();
 }
 
+bool swift::diagnoseCasePackBinding(VarDecl *var, Type subjectType) {
+  auto &ctx = var->getASTContext();
+  if (!ctx.LangOpts.hasFeature(Feature::PackDestructuring) ||
+      var->isInvalid() || !var->hasName())
+    return false;
+
+  if (subjectType && !subjectType->hasError() && !subjectType->isCopyable()) {
+    if (auto *name = var->getNamingPattern()) {
+      if (name->isPackBinding()) {
+        ctx.Diags.diagnose(var->getLoc(), diag::pack_binding_case_copyable);
+        return true;
+      }
+    }
+  }
+
+  auto *first = var->getCanonicalVarDecl();
+  if (first != var && !first->isInvalid() &&
+      !haveMatchingPackBindings(first, var)) {
+    ctx.Diags.diagnose(var->getLoc(), diag::pack_binding_case_shape,
+                       var->getName());
+    return true;
+  }
+  return false;
+}
+
 /// Check the correctness of a 'fallthrough' statement.
 ///
 /// \returns true if an error occurred.
@@ -1912,20 +1938,14 @@ public:
       if (!vd->hasName() || vd->isInvalid())
         return;
 
-      if (Ctx.LangOpts.hasFeature(Feature::PackDestructuring) && subjectType &&
-          !subjectType->hasError() && !subjectType->isCopyable()) {
-        if (auto *name = vd->getNamingPattern()) {
-          if (name->isPackBinding())
-            Ctx.Diags.diagnose(vd->getLoc(), diag::pack_binding_case_copyable);
-        }
-      }
-
       // We know that prev var decls matches the initial var decl. So if we can
       // match prevVarDecls, we can also match initial var decl... So for each
       // decl in prevVarDecls...
       auto expected = vd->getParentVarDecl();
-      if (!expected)
+      if (!expected) {
+        diagnoseCasePackBinding(vd, subjectType);
         return;
+      }
 
       // Then we check for errors.
       //
@@ -1971,10 +1991,8 @@ public:
             vd->getInterfaceType(), initialCaseVarDecl->getInterfaceType());
         vd->setInvalid();
         initialCaseVarDecl->setInvalid();
-      } else if (!initialCaseVarDecl->isInvalid() &&
-                 !haveMatchingPackBindings(initialCaseVarDecl, vd)) {
-        Ctx.Diags.diagnose(vd->getLoc(), diag::pack_binding_case_shape,
-                           vd->getName());
+      } else {
+        diagnoseCasePackBinding(vd, subjectType);
       }
     });
   }

@@ -1695,6 +1695,22 @@ AllowInvalidPackReference::create(ConstraintSystem &cs, Type packType,
 
 bool AllowInvalidPackExpansion::diagnose(const Solution &solution,
                                          bool asNote) const {
+  if (auto *pattern = getAsPattern<TuplePattern>(getAnchor());
+      pattern && pattern->hasPackBinding()) {
+    if (asNote)
+      return false;
+    auto &diags = getConstraintSystem().getASTContext().Diags;
+    auto loc = pattern->getStartLoc();
+    auto type = solution.getResolvedType(pattern);
+    auto *tuple = type->getAs<TupleType>();
+    if (!tuple)
+      diags.diagnose(loc, diag::tuple_pattern_in_non_tuple_context, type);
+    else if (tuple->getNumElements() < pattern->getNumElements() - 1)
+      diags.diagnose(loc, diag::tuple_pattern_length_mismatch, type);
+    else
+      diags.diagnose(loc, diag::pack_binding_unknown_shape);
+    return true;
+  }
   InvalidPackExpansion failure(solution, getLocator());
   return failure.diagnose(asNote);
 }
