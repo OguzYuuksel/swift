@@ -596,8 +596,52 @@ void IsPattern::setCastType(Type type) {
 
 TypeRepr *IsPattern::getCastTypeRepr() const { return CastType->getTypeRepr(); }
 
+/// In a pattern such as `.success(let head, repeat each tail)`, only
+/// `head` is in the lexical scope of a 'let'. Recognize the final name
+/// as a binding before the parser collects the variables of the case.
+/// A list without an explicit binding retains its expression meaning.
+static void bindTrailingPack(ASTContext &ctx, Expr *expr, DeclContext *dc) {
+  ArrayRef<Expr *> elements;
+  if (auto *tuple = dyn_cast<TupleExpr>(expr)) {
+    elements = tuple->getElements();
+  } else if (auto *call = dyn_cast<CallExpr>(expr)) {
+    if (!isa<UnresolvedMemberExpr, UnresolvedDotExpr>(call->getFn()))
+      return;
+    elements = call->getArgs()->getArgExprs();
+  }
+
+  if (elements.size() < 2)
+    return;
+  auto *expansion = dyn_cast<PackExpansionExpr>(elements.back());
+  if (!expansion)
+    return;
+  auto *each = dyn_cast<PackElementExpr>(expansion->getPatternExpr());
+  if (!each)
+    return;
+  auto *ref = dyn_cast<UnresolvedDeclRefExpr>(each->getPackRefExpr());
+  if (!ref || !ref->getName().isSimpleName() || ref->getName().isSpecial())
+    return;
+
+  for (auto *element : elements.drop_back()) {
+    auto *pattern = dyn_cast<UnresolvedPatternExpr>(element);
+    if (!pattern)
+      continue;
+    auto *binding = dyn_cast<BindingPattern>(pattern->getSubPattern());
+    if (!binding || binding->getIntroducer() != VarDecl::Introducer::Let)
+      continue;
+    auto *var = new (ctx) VarDecl(
+        /*IsStatic=*/false, VarDecl::Introducer::Let, ref->getLoc(),
+        ref->getName().getBaseIdentifier(), dc);
+    each->setPackRefExpr(
+        new (ctx) UnresolvedPatternExpr(new (ctx) NamedPattern(var)));
+    return;
+  }
+}
+
 ExprPattern *ExprPattern::createParsed(ASTContext &ctx, Expr *E,
                                        DeclContext *DC) {
+  if (ctx.LangOpts.hasFeature(Feature::PackDestructuring))
+    bindTrailingPack(ctx, E, DC);
   return new (ctx) ExprPattern(E, DC, /*isResolved*/ false);
 }
 

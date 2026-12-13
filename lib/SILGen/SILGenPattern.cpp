@@ -274,6 +274,16 @@ static Pattern *getSimilarSpecializingPattern(Pattern *p, Pattern *first) {
   // If the patterns are exactly the same kind, we might be able to treat them
   // similarly.
   switch (p->getKind()) {
+  case PatternKind::Tuple: {
+    // All rows specialized together must agree on which fields are
+    // collected into the suffix column.
+    auto *tuple = cast<TuplePattern>(p);
+    auto *other = dyn_cast<TuplePattern>(first);
+    if (!other || tuple->hasPackBinding() != other->hasPackBinding() ||
+        tuple->getNumElements() != other->getNumElements())
+      return nullptr;
+    return tuple;
+  }
   case PatternKind::EnumElement:
   case PatternKind::OptionalSome: {
     // If one is an OptionalSomePattern and one is an EnumElementPattern, then
@@ -284,7 +294,6 @@ static Pattern *getSimilarSpecializingPattern(Pattern *p, Pattern *first) {
       return p;
     LLVM_FALLTHROUGH;
   }
-  case PatternKind::Tuple:
   case PatternKind::Named:
   case PatternKind::Any:
   case PatternKind::Bool:
@@ -562,10 +571,6 @@ private:
 
   void emitSpecializedDispatch(ClauseMatrix &matrix, ArgArray args,
                                unsigned &lastRow, unsigned column,
-                               const FailureHandler &failure);
-  void emitTupleObjectDispatch(ArrayRef<RowToSpecialize> rows,
-                               ConsumableManagedValue src,
-                               const SpecializationHandler &handleSpec,
                                const FailureHandler &failure);
   void emitTupleDispatch(ArrayRef<RowToSpecialize> rows,
                          ConsumableManagedValue src,
@@ -1719,46 +1724,74 @@ emitReabstractedSubobject(SILGenFunction &SGF, SILLocation loc,
            SGF.emitOrigToSubstValue(loc, mv, abstraction, substFormalType));
 }
 
-void PatternMatchEmission::emitTupleObjectDispatch(
-    ArrayRef<RowToSpecialize> rows, ConsumableManagedValue src,
-    const SpecializationHandler &handleCase,
-    const FailureHandler &outerFailure) {
-  // Construct the specialized rows.
-  SmallVector<SpecializedRow, 4> specializedRows;
-  specializedRows.resize(rows.size());
-  for (unsigned i = 0, e = rows.size(); i != e; ++i) {
-    specializedRows[i].RowIndex = rows[i].RowIndex;
+/// A singleton suffix already occupies one column in the source tuple,
+/// even if its value is itself a tuple.
+static bool needsPackGrouping(TuplePattern *pattern) {
+  if (!pattern->hasPackBinding())
+    return false;
+  auto *suffix = cast<NamedPattern>(pattern->getElements().back().getPattern());
+  return !suffix->isSingletonPackBinding();
+}
 
-    auto pattern = cast<TuplePattern>(rows[i].Pattern);
-    for (auto &elt : pattern->getElements()) {
-      specializedRows[i].Patterns.push_back(elt.getPattern());
+/// Produce one argument for each written pattern. Keep the scalar prefix
+/// as individual values and initialize the suffix as a single tuple, using
+/// the normal tuple initialization machinery for dynamic pack expansions.
+static SmallVector<ConsumableManagedValue, 4>
+destructurePackPattern(SILGenFunction &SGF, TuplePattern *pattern,
+                       ManagedValue value) {
+  class PrefixInitialization final : public Initialization {
+    ConsumableManagedValue &Result;
+
+  public:
+    explicit PrefixInitialization(ConsumableManagedValue &result)
+        : Result(result) {}
+
+    void copyOrInitValueInto(SILGenFunction &SGF, SILLocation loc,
+                             ManagedValue value, bool isInit) override {
+      assert(isInit);
+      Result = ConsumableManagedValue::forOwned(value);
     }
-  }
+  };
 
-  auto firstPat = rows[0].Pattern;
-  SILLocation loc = firstPat;
+  auto type = cast<TupleType>(pattern->getType()->getCanonicalType());
+  TupleInitialization init(type);
+  SmallVector<ConsumableManagedValue, 4> args(pattern->getNumElements());
+  for (auto index : range(pattern->getNumElements() - 1))
+    init.SubInitializations.emplace_back(new PrefixInitialization(args[index]));
 
-  // Final consumption here will be either BorrowAlways or TakeAlways.
-  ManagedValue v = src.getFinalManagedValue();
+  auto *suffix = pattern->getElements().back().getPattern();
+  auto suffixType = suffix->getType()->getCanonicalType();
+  auto &lowering = SGF.getTypeLowering(suffixType);
+  auto storage = SGF.emitTemporary(suffix, lowering);
+  SmallVector<InitializationPtr, 4> buffer;
+  auto fields =
+      storage->splitIntoTupleElements(SGF, suffix, suffixType, buffer);
+  for (auto &field : fields)
+    init.SubInitializations.push_back(std::move(field));
 
-  SmallVector<ConsumableManagedValue, 8> destructured;
-  SGF.B.emitDestructureValueOperation(
-      loc, v, [&](unsigned index, ManagedValue v) {
-        destructured.push_back({v, src.getFinalConsumption()});
-      });
-
-  // Since we did all of our work at +0, we just send down the outer failure.
-  handleCase(destructured, specializedRows, outerFailure);
+  value.forwardInto(SGF, pattern, &init);
+  storage->finishInitialization(SGF);
+  auto tail = storage->getManagedAddress();
+  if (lowering.isLoadableOrOpaque(SGF.F))
+    tail = SGF.B.createLoadTake(suffix, tail);
+  args.back() = ConsumableManagedValue::forOwned(tail);
+  return args;
 }
 
 /// Perform specialized dispatch for tuples.
-///
-/// This is simple; all the tuples have the same structure.
-void PatternMatchEmission::
-emitTupleDispatch(ArrayRef<RowToSpecialize> rows, ConsumableManagedValue src,
-                  const SpecializationHandler &handleCase,
-                  const FailureHandler &outerFailure) {
-  auto firstPat = rows[0].Pattern;
+void PatternMatchEmission::emitTupleDispatch(
+    ArrayRef<RowToSpecialize> rows, ConsumableManagedValue src,
+    const SpecializationHandler &handleCase,
+    const FailureHandler &outerFailure) {
+  SmallVector<SpecializedRow, 4> specializedRows(rows.size());
+  for (unsigned i = 0, e = rows.size(); i != e; ++i) {
+    specializedRows[i].RowIndex = rows[i].RowIndex;
+    auto *pattern = cast<TuplePattern>(rows[i].Pattern);
+    for (auto &elt : pattern->getElements())
+      specializedRows[i].Patterns.push_back(elt.getPattern());
+  }
+
+  auto *firstPat = cast<TuplePattern>(rows.front().Pattern);
   SILLocation loc = firstPat;
 
   // If our source is an address that is loadable, perform a load_borrow.
@@ -1769,6 +1802,14 @@ emitTupleDispatch(ArrayRef<RowToSpecialize> rows, ConsumableManagedValue src,
            "Can only occur if base type is address only?!");
     src = {SGF.B.createLoadBorrow(loc, src.getFinalManagedValue()),
            CastConsumptionKind::BorrowAlways};
+  }
+
+  if (needsPackGrouping(firstPat)) {
+    // Obtain an owned value before regrouping. On a refutable path the
+    // original subject must still be available to subsequent cases.
+    auto args =
+        destructurePackPattern(SGF, firstPat, SGF.getManagedValue(loc, src));
+    return handleCase(args, specializedRows, outerFailure);
   }
 
   // Then if we have an object...
@@ -1786,19 +1827,12 @@ emitTupleDispatch(ArrayRef<RowToSpecialize> rows, ConsumableManagedValue src,
            "Can only occur if base type is address only?!");
 
     // Then perform a forward or reborrow destructure on the object.
-    return emitTupleObjectDispatch(rows, src, handleCase, outerFailure);
-  }
-
-  // Construct the specialized rows.
-  SmallVector<SpecializedRow, 4> specializedRows;
-  specializedRows.resize(rows.size());
-  for (unsigned i = 0, e = rows.size(); i != e; ++i) {
-    specializedRows[i].RowIndex = rows[i].RowIndex;
-
-    auto pattern = cast<TuplePattern>(rows[i].Pattern);
-    for (auto &elt : pattern->getElements()) {
-      specializedRows[i].Patterns.push_back(elt.getPattern());
-    }
+    SmallVector<ConsumableManagedValue, 8> destructured;
+    SGF.B.emitDestructureValueOperation(
+        loc, src.getFinalManagedValue(), [&](unsigned index, ManagedValue v) {
+          destructured.push_back({v, src.getFinalConsumption()});
+        });
+    return handleCase(destructured, specializedRows, outerFailure);
   }
 
   // At this point we know that we must have an address only type, since we
@@ -2921,6 +2955,12 @@ void PatternMatchEmission::emitDestructiveCaseBlocks() {
     void visitTuplePattern(TuplePattern *p, ManagedValue mv) {
       auto &SGF = emission.SGF;
       // Destructure the tuple and bind its components.
+      if (needsPackGrouping(p)) {
+        auto args = destructurePackPattern(SGF, p, mv);
+        for (auto i : indices(args))
+          visit(p->getElement(i).getPattern(), args[i].getFinalManagedValue());
+        return;
+      }
       if (mv.getType().isObject()) {
         auto destructure = SGF.B.createDestructureTuple(p, mv.forward(SGF));
         

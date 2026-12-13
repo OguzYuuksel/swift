@@ -6088,6 +6088,18 @@ ERROR(tuple_pattern_length_mismatch,none,
       "tuple pattern has the wrong length for tuple type %0", (Type))
 ERROR(pack_binding_unknown_shape,none,
       "cannot split a pack of unknown length in a tuple pattern", ())
+ERROR(pack_binding_case_position,none,
+      "a pack binding must be the last, unlabeled element of a "
+      "tuple pattern with a nonempty prefix", ())
+ERROR(pack_binding_case_let,none,
+      "a pack binding requires a 'let' pattern", ())
+ERROR(pack_binding_case_copyable,none,
+      "a switch pack binding requires a 'Copyable' subject", ())
+ERROR(pack_binding_case_shape,none,
+      "pattern variable %0 must bind the same number of elements in "
+      "each case pattern", (Identifier))
+ERROR(pack_binding_requires_independent_subject,none,
+      "pack binding requires an independently type-checked subject", ())
 ERROR(pack_binding_requires_independent_initializer,none,
       "pack binding requires an independently type-checked initializer", ())
 ERROR(tuple_pattern_label_mismatch,none,

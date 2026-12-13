@@ -1514,6 +1514,22 @@ namespace {
       }
     }
 
+    /// Matching a pack binding covers every remaining field, including
+    /// zero fields. Keep the constructor arity aligned with the subject.
+    static void projectTuplePattern(const TuplePattern *tuple,
+                                    SmallVectorImpl<Space> &spaces) {
+      auto elements = tuple->getElements();
+      if (tuple->hasPackBinding())
+        elements = elements.drop_back();
+      for (auto &elt : elements)
+        spaces.push_back(projectPattern(elt.getPattern()));
+      if (tuple->hasPackBinding()) {
+        auto fields = tuple->getType()->castTo<TupleType>()->getElements();
+        for (auto &field : fields.drop_front(elements.size()))
+          spaces.push_back(Space::forType(field.getType(), field.getName()));
+      }
+    }
+
     /// Recursively project a pattern into a Space.
     static Space projectPattern(const Pattern *item) {
       switch (item->getKind()) {
@@ -1602,10 +1618,7 @@ namespace {
         switch (SP->getKind()) {
         case PatternKind::Tuple: {
           auto *TP = dyn_cast<TuplePattern>(SP);
-          llvm::transform(TP->getElements(), std::back_inserter(conArgSpace),
-                          [&](TuplePatternElt pate) {
-                            return projectPattern(pate.getPattern());
-                          });
+          projectTuplePattern(TP, conArgSpace);
           // FIXME: Compound names.
           return Space::forConstructor(item->getType(),
                                        VP->getName().getBaseIdentifier(),
@@ -1654,10 +1667,7 @@ namespace {
       case PatternKind::Tuple: {
         auto *TP = cast<TuplePattern>(item);
         SmallVector<Space, 4> conArgSpace;
-        llvm::transform(TP->getElements(), std::back_inserter(conArgSpace),
-                        [&](TuplePatternElt pate) {
-                          return projectPattern(pate.getPattern());
-                        });
+        projectTuplePattern(TP, conArgSpace);
         return Space::forConstructor(item->getType(), Identifier(),
                                      conArgSpace);
       }

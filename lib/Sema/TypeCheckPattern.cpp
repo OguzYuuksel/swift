@@ -279,17 +279,52 @@ public:
     return ExprPattern::createResolved(Context, E, DC);
   }
 
+  /// Resolve a pack binding in a switch or conditional pattern. Keep expansion
+  /// expressions that refer to existing values on the expression path.
+  Pattern *getMatchingElementPattern(Expr *expr, bool canBindPack) {
+    auto *expansion = dyn_cast<PackExpansionExpr>(expr);
+    if (!expansion || !Context.LangOpts.hasFeature(Feature::PackDestructuring))
+      return getSubExprPattern(expr);
+    auto *each = dyn_cast<PackElementExpr>(expansion->getPatternExpr());
+    if (!each)
+      return getSubExprPattern(expr);
+    auto *binding = dyn_cast<UnresolvedPatternExpr>(each->getPackRefExpr());
+    if (!binding)
+      return getSubExprPattern(expr);
+    auto *name = dyn_cast<NamedPattern>(binding->getSubPattern());
+    if (!name)
+      return getSubExprPattern(expr);
+    auto *var = name->getDecl();
+    auto *owner = var->getRecursiveParentPatternStmt();
+    if (auto *stmt = dyn_cast_or_null<CaseStmt>(owner)) {
+      if (stmt->getParentKind() != CaseParentKind::Switch)
+        return getSubExprPattern(expr);
+    } else if (!isa_and_nonnull<LabeledConditionalStmt>(owner)) {
+      return getSubExprPattern(expr);
+    }
+    if (!canBindPack)
+      Context.Diags.diagnose(expr->getLoc(), diag::pack_binding_case_position);
+    else if (!var->isLet())
+      Context.Diags.diagnose(expr->getLoc(), diag::pack_binding_case_let);
+    else
+      name->setIsPackBinding();
+    return name;
+  }
+
   /// Turn an argument list into a matching tuple or paren pattern.
   Pattern *composeTupleOrParenPattern(ArgumentList *args) {
     assert(!args->hasAnyInOutArgs());
     if (auto *unary = args->getUnlabeledUnaryExpr()) {
-      auto *subPattern = getSubExprPattern(unary);
+      auto *subPattern =
+          getMatchingElementPattern(unary, /*canBindPack=*/false);
       return new (Context)
           ParenPattern(args->getLParenLoc(), subPattern, args->getRParenLoc());
     }
     SmallVector<TuplePatternElt, 4> elts;
     for (auto arg : *args) {
-      auto *subPattern = getSubExprPattern(arg.getExpr());
+      auto *subPattern = getMatchingElementPattern(
+          arg.getExpr(),
+          !elts.empty() && elts.size() + 1 == args->size() && !arg.hasLabel());
       elts.emplace_back(arg.getLabel(), arg.getLabelLoc(), subPattern);
     }
     return TuplePattern::create(Context, args->getLParenLoc(), elts,
@@ -399,7 +434,8 @@ public:
   
   // Convert a paren expr to a pattern if it contains a pattern.
   Pattern *visitParenExpr(ParenExpr *E) {
-    Pattern *subPattern = getSubExprPattern(E->getSubExpr());
+    Pattern *subPattern =
+        getMatchingElementPattern(E->getSubExpr(), /*canBindPack=*/false);
     return new (Context)
         ParenPattern(E->getLParenLoc(), subPattern, E->getRParenLoc());
   }
@@ -410,7 +446,8 @@ public:
     SmallVector<TuplePatternElt, 4> patternElts;
 
     for (unsigned i = 0, e = E->getNumElements(); i != e; ++i) {
-      Pattern *pattern = getSubExprPattern(E->getElement(i));
+      Pattern *pattern = getMatchingElementPattern(
+          E->getElement(i), i && i + 1 == e && E->getElementName(i).empty());
       patternElts.push_back(TuplePatternElt(E->getElementName(i),
                                             E->getElementNameLoc(i),
                                             pattern));
@@ -1053,6 +1090,16 @@ void repairTupleOrAssociatedValuePatternIfApplicable(
     auto *tuplePattern = dyn_cast<TuplePattern>(enumElementInnerPat);
     if (!tuplePattern)
       return;
+
+    // A trailing pack can match any number of tuple fields. It is not
+    // spelling a fixed list of associated values in this case.
+    if (tuplePattern->hasPackBinding()) {
+      enumElementInnerPat = new (Ctx)
+          ParenPattern(enumElementInnerPat->getStartLoc(), enumElementInnerPat,
+                       enumElementInnerPat->getEndLoc());
+      enumElementInnerPat->setImplicit();
+      return;
+    }
 
     DE.diagnose(enumElementInnerPat->getLoc(),
                 diag::converting_several_associated_values_into_tuple,

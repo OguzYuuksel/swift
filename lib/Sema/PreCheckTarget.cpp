@@ -1276,21 +1276,33 @@ static bool splitTupleExpansion(DeclContext *dc, Expr *expr,
 
   // Don't request a type for an untyped closure parameter or local binding
   // whose type is being inferred by the surrounding constraint system.
+  NamedPattern *name = nullptr;
   if (isa<ParamDecl>(var)) {
     if (!var->hasInterfaceType())
       return false;
+  } else if (isa_and_nonnull<CaseStmt, LabeledConditionalStmt>(
+                 var->getRecursiveParentPatternStmt())) {
+    // A guard or where clause can see a typed pattern before the bound
+    // declaration has cached its interface type. Avoid forcing an unchecked
+    // pattern while solving the enclosing expression.
+    auto *binding = var->getCanonicalVarDecl();
+    if (!var->hasInterfaceType()) {
+      auto *pattern = binding->getParentPattern();
+      if (!pattern || !pattern->hasType() || pattern->getType()->hasError())
+        return false;
+    }
+    name = binding->getNamingPattern();
   } else {
     auto *pbd = var->getParentPatternBinding();
     if (!pbd ||
         !pbd->isInitializerChecked(pbd->getPatternEntryIndexForVarDecl(var)) ||
         !var->hasStorage())
       return false;
-    if (auto *name = var->getNamingPattern()) {
-      if (name->isSingletonPackBinding()) {
-        elements.push_back(ref);
-        return true;
-      }
-    }
+    name = var->getNamingPattern();
+  }
+  if (name && name->isSingletonPackBinding()) {
+    elements.push_back(ref);
+    return true;
   }
 
   // A local generic function can capture a tuple from an outer function.
@@ -1316,7 +1328,6 @@ static bool splitTupleExpansion(DeclContext *dc, Expr *expr,
   if (tuple->getNumElements() == 0) {
     // Only elide references to eagerly initialized empty suffixes. A
     // reference to a library global can trigger lazy initialization.
-    auto *name = isa<ParamDecl>(var) ? nullptr : var->getNamingPattern();
     return name && name->isPackBinding() &&
            (var->getDeclContext()->isLocalContext() || var->isTopLevelGlobal());
   }
@@ -1862,7 +1873,57 @@ public:
     return Action::Continue(expr);
   }
 
+  /// A switch expression, closure or result builder infers the types of its
+  /// bindings together with the body. A pack binding needs the subject's
+  /// type first. Look through unresolved patterns without resolving them
+  /// ahead of constraint generation.
+  bool diagnoseDependentPackBinding(Pattern *pattern) {
+    struct Finder : ASTWalker {
+      SourceLoc loc;
+
+      PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
+        if (auto *expansion = dyn_cast<PackExpansionExpr>(expr)) {
+          auto *each = dyn_cast<PackElementExpr>(expansion->getPatternExpr());
+          if (each && isa<UnresolvedPatternExpr>(each->getPackRefExpr())) {
+            loc = expansion->getLoc();
+            return Action::Stop();
+          }
+        }
+        return Action::VisitNodeIf(!isa<ClosureExpr>(expr), expr);
+      }
+
+      PreWalkResult<Pattern *> walkToPatternPre(Pattern *pat) override {
+        if (auto *name = dyn_cast<NamedPattern>(pat)) {
+          if (name->isPackBinding()) {
+            loc = name->getLoc();
+            return Action::Stop();
+          }
+        }
+        return Action::Continue(pat);
+      }
+    } finder;
+
+    pattern->walk(finder);
+    if (!finder.loc)
+      return false;
+    Ctx.Diags.diagnose(finder.loc,
+                       diag::pack_binding_requires_independent_subject);
+    return true;
+  }
+
   PreWalkResult<Stmt *> walkToStmtPre(Stmt *stmt) override {
+    if (Ctx.LangOpts.hasFeature(Feature::PackDestructuring)) {
+      if (auto *caseStmt = dyn_cast<CaseStmt>(stmt)) {
+        for (auto &item : caseStmt->getMutableCaseLabelItems())
+          if (diagnoseDependentPackBinding(item.getPattern()))
+            return Action::Stop();
+      } else if (auto *conditional = dyn_cast<LabeledConditionalStmt>(stmt)) {
+        for (auto &condition : conditional->getCond())
+          if (auto *pattern = condition.getPatternOrNull())
+            if (diagnoseDependentPackBinding(pattern))
+              return Action::Stop();
+      }
+    }
     if (auto *RS = dyn_cast<ReturnStmt>(stmt)) {
       // Pre-check a return statement, which includes potentially turning it
       // into a FailStmt.

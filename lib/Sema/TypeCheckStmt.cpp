@@ -1256,6 +1256,20 @@ static bool typeCheckConditionForStatement(LabeledConditionalStmt *stmt,
   return false;
 }
 
+/// Equal types do not guarantee equal expansion arity: a single tuple
+/// field and several scalar fields can have the same tuple type.
+static bool haveMatchingPackBindings(VarDecl *first, VarDecl *second) {
+  if (!first->getASTContext().LangOpts.hasFeature(Feature::PackDestructuring))
+    return true;
+
+  auto *lhs = first->getNamingPattern();
+  auto *rhs = second->getNamingPattern();
+  if (!lhs || !rhs)
+    return true;
+  return lhs->isPackBinding() == rhs->isPackBinding() &&
+         lhs->isSingletonPackBinding() == rhs->isSingletonPackBinding();
+}
+
 /// Check the correctness of a 'fallthrough' statement.
 ///
 /// \returns true if an error occurred.
@@ -1295,6 +1309,10 @@ bool swift::checkFallthroughStmt(FallthroughStmt *FS) {
             previous->getTypeInContext(), expected->getTypeInContext());
         previous->setInvalid();
         expected->setInvalid();
+      } else if (!haveMatchingPackBindings(expected,
+                                           previous->getCanonicalVarDecl())) {
+        ctx.Diags.diagnose(FS->getLoc(), diag::pack_binding_case_shape,
+                           expected->getName());
       }
 
       // Ok, we found our match. Make the previous fallthrough statement var
@@ -1894,6 +1912,14 @@ public:
       if (!vd->hasName() || vd->isInvalid())
         return;
 
+      if (Ctx.LangOpts.hasFeature(Feature::PackDestructuring) && subjectType &&
+          !subjectType->hasError() && !subjectType->isCopyable()) {
+        if (auto *name = vd->getNamingPattern()) {
+          if (name->isPackBinding())
+            Ctx.Diags.diagnose(vd->getLoc(), diag::pack_binding_case_copyable);
+        }
+      }
+
       // We know that prev var decls matches the initial var decl. So if we can
       // match prevVarDecls, we can also match initial var decl... So for each
       // decl in prevVarDecls...
@@ -1945,6 +1971,10 @@ public:
             vd->getInterfaceType(), initialCaseVarDecl->getInterfaceType());
         vd->setInvalid();
         initialCaseVarDecl->setInvalid();
+      } else if (!initialCaseVarDecl->isInvalid() &&
+                 !haveMatchingPackBindings(initialCaseVarDecl, vd)) {
+        Ctx.Diags.diagnose(vd->getLoc(), diag::pack_binding_case_shape,
+                           vd->getName());
       }
     });
   }
