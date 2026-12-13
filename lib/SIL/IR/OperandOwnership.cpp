@@ -1240,6 +1240,7 @@ BUILTIN_OPERAND_OWNERSHIP(TrivialUse, TaskPopDeadline)
 
 // The buffers are passed by address, and address operands are trivial at the
 // SIL level.
+BUILTIN_OPERAND_OWNERSHIP(TrivialUse, ApplyPackSplit)
 BUILTIN_OPERAND_OWNERSHIP(TrivialUse, CreateSplitContinuation)
 // The runtime uses the handlers until the await resumes.
 BUILTIN_OPERAND_OWNERSHIP(BitwiseEscape, GetSplitContinuationAddr)

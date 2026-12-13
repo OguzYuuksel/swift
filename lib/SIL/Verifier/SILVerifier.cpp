@@ -29,6 +29,7 @@
 #include "swift/Basic/Range.h"
 #include "swift/ClangImporter/ClangModule.h"
 #include "swift/SIL/AddressWalker.h"
+#include "swift/SIL/ApplyPackSplit.h"
 #include "swift/SIL/ApplySite.h"
 #include "swift/SIL/BasicBlockBits.h"
 #include "swift/SIL/BasicBlockUtils.h"
@@ -2881,6 +2882,22 @@ public:
 
     auto builtinKind = BI->getBuiltinKind();
     auto arguments = BI->getArguments();
+
+    if (builtinKind == BuiltinValueKind::ApplyPackSplit) {
+      auto subs = BI->getSubstitutions();
+      auto replacements = subs.getReplacementTypes();
+      require(replacements.size() == 1,
+              "applyPackSplit requires a single pack substitution");
+      if (replacements.size() != 1)
+        return;
+      auto sig = getPackSplitSourceSignature(arguments, BI->getType());
+      require(sig &&
+                  sig == subs.getGenericSignature().getCanonicalSignature() &&
+                  packSplitInputMatches(BI->getModule(),
+                                        arguments[1]->getType(), subs),
+              "invalid continuation, operands or result of applyPackSplit");
+      return;
+    }
 
     if (builtinKind == BuiltinValueKind::ZeroInitializer ||
         builtinKind == BuiltinValueKind::PrepareInitialization) {

@@ -30,6 +30,7 @@
 #include "swift/Parse/Lexer.h"
 #include "swift/Parse/ParseSILSupport.h"
 #include "swift/SIL/AbstractionPattern.h"
+#include "swift/SIL/ApplyPackSplit.h"
 #include "swift/SIL/OwnershipUtils.h"
 #include "swift/SIL/ParseTestSpecification.h"
 #include "swift/SIL/SILArgument.h"
@@ -3341,21 +3342,24 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     SmallVector<ValueDecl *, 2> foundBuiltins;
     P.Context.TheBuiltinModule->lookupMember(
         foundBuiltins, P.Context.TheBuiltinModule, Id, Identifier());
-    if (foundBuiltins.empty()) {
+    bool isPackSplit =
+        foundBuiltins.empty() &&
+        P.Context.LangOpts.hasFeature(Feature::PackDestructuring) &&
+        Id.str() == BuiltinNames::ApplyPackSplit;
+    if (foundBuiltins.empty() && !isPackSplit) {
       P.diagnose(P.Tok, diag::expected_tok_in_sil_instr, "builtin name");
       return true;
     }
-    assert(foundBuiltins.size() == 1 && "ambiguous builtin name?!");
-
-    auto *builtinFunc = cast<FuncDecl>(foundBuiltins[0]);
-    GenericSignature genericSig = builtinFunc->getGenericSignature();
+    assert(foundBuiltins.size() <= 1 && "ambiguous builtin name?!");
 
     SmallVector<ParsedSubstitution, 4> parsedSubs;
     SubstitutionMap subMap;
     if (parseSubstitutions(parsedSubs))
       return true;
 
-    if (!parsedSubs.empty()) {
+    if (!isPackSplit && !parsedSubs.empty()) {
+      auto *builtinFunc = cast<FuncDecl>(foundBuiltins[0]);
+      GenericSignature genericSig = builtinFunc->getGenericSignature();
       if (!genericSig) {
         P.diagnose(P.Tok, diag::sil_substitutions_on_non_polymorphic_type);
         return true;
@@ -3397,6 +3401,30 @@ bool SILParser::parseSpecificSILInstruction(SILBuilder &B,
     SILType ResultTy;
     if (parseSILType(ResultTy))
       return true;
+
+    // The continuation operand supplies the signature of this SIL-only builtin.
+    if (isPackSplit) {
+      if (parsedSubs.size() != 1) {
+        P.diagnose(OpcodeLoc, parsedSubs.empty()
+                                  ? diag::sil_missing_substitutions
+                                  : diag::sil_too_many_substitutions);
+        return true;
+      }
+      auto sig = getPackSplitSourceSignature(Args, ResultTy);
+      if (!sig || !parsedSubs.front().replacement->is<PackType>()) {
+        P.diagnose(OpcodeLoc, diag::expected_tok_in_sil_instr,
+                   "valid applyPackSplit arguments");
+        return true;
+      }
+      subMap = getApplySubstitutionsFromParsed(*this, sig, parsedSubs);
+      if (!subMap)
+        return true;
+      if (!packSplitInputMatches(SILMod, Args[1]->getType(), subMap)) {
+        P.diagnose(OpcodeLoc, diag::expected_tok_in_sil_instr,
+                   "pack matching the applyPackSplit substitution");
+        return true;
+      }
+    }
 
     if (parseSILDebugLocation(InstLoc, B))
       return true;

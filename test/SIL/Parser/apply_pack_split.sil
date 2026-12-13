@@ -1,0 +1,68 @@
+// RUN: %empty-directory(%t)
+// RUN: split-file %s %t
+// RUN: %target-sil-opt -enable-experimental-feature PackDestructuring -sil-print-types -enable-sil-verify-all %t/valid.sil | \
+// RUN:   %target-sil-opt -enable-experimental-feature PackDestructuring -sil-print-types -enable-sil-verify-all | %FileCheck %s
+// RUN: %target-sil-opt -enable-experimental-feature PackDestructuring -verify %t/invalid.sil
+
+// REQUIRES: swift_feature_PackDestructuring
+
+//--- valid.sil
+import Builtin
+import Swift
+
+sil @step : $@convention(thin) <each T><Head, each Tail> (@in_guaranteed Head, @pack_guaranteed Pack{repeat each Tail}) -> (@out Head, @pack_out Pack{repeat each Tail})
+
+// CHECK-LABEL: sil @split :
+// CHECK: [[COUNT:%.*]] = pack_length $Pack{repeat each T}
+// CHECK: [[STEP:%.*]] = function_ref @step
+// CHECK: builtin "applyPackSplit"<Pack{repeat each T}>([[STEP]] : {{.*}}, %1 : $*Pack{repeat each T}, %0 : $*Pack{repeat each T}) : $()
+sil @split : $@convention(thin) <each T> (@pack_guaranteed Pack{repeat each T}) -> @pack_out Pack{repeat each T} {
+bb0(%0 : $*Pack{repeat each T}, %1 : $*Pack{repeat each T}):
+  %len = pack_length $Pack{repeat each T}
+  %zero = integer_literal $Builtin.Word, 0
+  %empty = builtin "cmp_eq_Word"(%len, %zero) : $Builtin.Int1
+  cond_br %empty, bb2, bb1
+bb1:
+  %fn = function_ref @step : $@convention(thin) <each T><Head, each Tail> (@in_guaranteed Head, @pack_guaranteed Pack{repeat each Tail}) -> (@out Head, @pack_out Pack{repeat each Tail})
+  %value = builtin "applyPackSplit"<Pack{repeat each T}>(%fn, %1, %0) : $()
+  br bb3
+bb2:
+  br bb3
+bb3:
+  %ret = tuple ()
+  return %ret : $()
+}
+
+//--- invalid.sil
+import Builtin
+import Swift
+
+sil @step : $@convention(thin) <each T><Head, each Tail> (@in_guaranteed Head, @pack_guaranteed Pack{repeat each Tail}) -> Int
+
+sil @wrong_pack : $@convention(thin) <each T> (@pack_guaranteed Pack{repeat each T}) -> () {
+bb0(%0 : $*Pack{repeat each T}):
+  %fn = function_ref @step : $@convention(thin) <each T><Head, each Tail> (@in_guaranteed Head, @pack_guaranteed Pack{repeat each Tail}) -> Int
+  // expected-error@+1 {{expected 'pack matching the applyPackSplit substitution'}}
+  %bad = builtin "applyPackSplit"<Pack{Int}>(%fn, %0) : $Int
+  %ret = tuple ()
+  return %ret : $()
+}
+
+sil @extra_count : $@convention(thin) <each T> (@pack_guaranteed Pack{repeat each T}) -> () {
+bb0(%0 : $*Pack{repeat each T}):
+  %len = pack_length $Pack{repeat each T}
+  %fn = function_ref @step : $@convention(thin) <each T><Head, each Tail> (@in_guaranteed Head, @pack_guaranteed Pack{repeat each Tail}) -> Int
+  // expected-error@+1 {{expected 'valid applyPackSplit arguments'}}
+  %extra = builtin "applyPackSplit"<Pack{repeat each T}>(%fn, %0, %len) : $Int
+  %ret = tuple ()
+  return %ret : $()
+}
+
+sil @wrong_result : $@convention(thin) <each T> (@pack_guaranteed Pack{repeat each T}) -> () {
+bb0(%0 : $*Pack{repeat each T}):
+  %fn = function_ref @step : $@convention(thin) <each T><Head, each Tail> (@in_guaranteed Head, @pack_guaranteed Pack{repeat each Tail}) -> Int
+  // expected-error@+1 {{expected 'valid applyPackSplit arguments'}}
+  %bad = builtin "applyPackSplit"<Pack{repeat each T}>(%fn, %0) : $()
+  %ret = tuple ()
+  return %ret : $()
+}

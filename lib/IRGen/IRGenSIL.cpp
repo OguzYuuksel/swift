@@ -104,6 +104,7 @@
 #include "GenStruct.h"
 #include "GenTuple.h"
 #include "GenType.h"
+#include "GenericRequirement.h"
 #include "IRGenDebugInfo.h"
 #include "IRGenModule.h"
 #include "MetadataLayout.h"
@@ -4127,6 +4128,95 @@ static void emitBuiltinCreateAsyncTask(IRGenSILFunction &IGF,
   IGF.setLoweredExplosion(i, out);
 }
 
+/// Invoke the success continuation of a nonempty pack pattern. The branch
+/// guarding the builtin establishes that both the value and metadata packs
+/// have a first element. The continuation borrows their suffixes for the call.
+static void emitBuiltinApplyPackSplit(IRGenSILFunction &IGF,
+                                      swift::BuiltinInst *i) {
+  auto operands = i->getArguments();
+  assert(operands.size() == 2 || operands.size() == 3);
+  auto fnType = operands[0]->getType().castTo<SILFunctionType>();
+  auto signature = fnType->getInvocationGenericSignature();
+  auto params = signature.getGenericParams();
+  assert(params.size() == 3 && params[0]->isParameterPack() &&
+         !params[1]->isParameterPack() && params[2]->isParameterPack());
+  CanType original = params[0], head = params[1], tail = params[2];
+  auto subs = i->getSubstitutions();
+  // Derive the length from the verified substitution. A separate length
+  // operand could disagree with the pack after specialization.
+  auto packType = subs.getReplacementTypes().front()->getCanonicalType();
+  auto *count = IGF.emitPackShapeExpression(packType);
+  auto *empty = IGF.Builder.CreateICmpEQ(count, IGF.IGM.getSize(Size(0)));
+  IGF.emitConditionalTrap(empty, "cannot split an empty pack",
+                          i->getDebugScope());
+  auto *tailCount = IGF.Builder.CreateSub(count, IGF.IGM.getSize(Size(1)));
+
+  auto first = [&](Address pack) { return IGF.Builder.CreateLoad(pack); };
+  auto suffix = [&](Address pack) {
+    return IGF.Builder.CreateConstArrayGEP(pack, 1, IGF.IGM.getPointerSize())
+        .getAddress();
+  };
+  auto pointerArray = [&](llvm::Value *base) {
+    return Address(base, IGF.IGM.PtrTy, IGF.IGM.getPointerAlignment());
+  };
+
+  // Both indirect results and arguments are packs of element addresses.
+  // The head is a single address. The tail is itself a pack of addresses.
+  SmallVector<llvm::Value *, 10> args;
+  auto appendSplitPack = [&](SILValue value) {
+    assert(value->getType().castTo<SILPackType>()->isElementAddress());
+    auto pack = pointerArray(IGF.getLoweredAddress(value).getAddress());
+    args.push_back(first(pack));
+    args.push_back(suffix(pack));
+  };
+  if (operands.size() == 3)
+    appendSplitPack(operands[2]);
+  appendSplitPack(operands[1]);
+
+  // Specializing the caller can require materializing new metadata packs.
+  // Keep them alive through the call and scope their cache entries accordingly.
+  Explosion result;
+  ConditionalDominanceScope scope(IGF);
+  IGF.withLocalStackPackAllocs([&] {
+    // The outer requirements precede the corresponding head and tail
+    // requirements. A null protocol identifies the type metadata pack.
+    llvm::SmallDenseMap<ProtocolDecl *, Address, 4> packs;
+    enumerateGenericSignatureRequirements(
+        signature, [&](GenericRequirement req) {
+          auto type = req.getTypeParameter();
+          assert(type == original || type == head || type == tail);
+          if (req.isShape()) {
+            args.push_back(type == tail ? tailCount : count);
+            return;
+          }
+
+          assert(req.isAnyMetadata() || req.isAnyWitnessTable());
+          if (type == original) {
+            auto *pack = emitGenericRequirementFromSubstitutions(
+                IGF, req, MetadataState::Complete, subs);
+            args.push_back(pack);
+            // The heap tag belongs to the full pack and must not reach a slice.
+            packs[req.getProtocol()] =
+                pointerArray(maskMetadataPackPointer(IGF, pack));
+            return;
+          }
+
+          auto base = packs.lookup(req.getProtocol());
+          auto *argument = type == head ? first(base) : suffix(base);
+          if (req.isCOMInterfaceAdjustment())
+            argument = IGF.Builder.CreatePtrToInt(argument, IGF.IGM.IntPtrTy);
+          args.push_back(argument);
+        });
+
+    const auto &fn = IGF.getLoweredValue(operands[0]).getFunctionPointer();
+    assert(fn.getFunctionType()->getNumParams() == args.size());
+    auto *call = IGF.Builder.CreateCall(fn, args);
+    if (!call->getType()->isVoidTy())
+      result.add(call);
+  });
+  IGF.setLoweredExplosion(i, result);
+}
+
 void IRGenSILFunction::visitBuiltinInst(swift::BuiltinInst *i) {
   const BuiltinInfo &builtin = getSILModule().getBuiltinInfo(i->getName());
 
@@ -4141,6 +4231,9 @@ void IRGenSILFunction::visitBuiltinInst(swift::BuiltinInst *i) {
 
   case BuiltinValueKind::CreateAsyncTask:
     return emitBuiltinCreateAsyncTask(*this, i);
+
+  case BuiltinValueKind::ApplyPackSplit:
+    return emitBuiltinApplyPackSplit(*this, i);
 
   case BuiltinValueKind::CreateSplitContinuation:
     return emitBuiltinCreateSplitContinuation(*this, i);

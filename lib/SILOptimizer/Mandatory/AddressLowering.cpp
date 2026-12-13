@@ -4257,6 +4257,7 @@ static OpaqueBuiltinKind classifyOpaqueBuiltin(BuiltinInst *bi) {
 
   case BuiltinValueKind::AddTaskLocalValue:
   case BuiltinValueKind::AddressOfRawLayout:
+  case BuiltinValueKind::ApplyPackSplit:
   case BuiltinValueKind::CreateSplitContinuation:
   case BuiltinValueKind::GetEnumTag:
   case BuiltinValueKind::GetSplitContinuationAddr:

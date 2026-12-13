@@ -466,6 +466,9 @@ void irgen::emitBuiltinCall(IRGenFunction &IGF, const BuiltinInfo &Builtin,
     return;
   }
 
+  case BuiltinValueKind::ApplyPackSplit:
+    llvm_unreachable("lowered by IRGenSILFunction");
+
   case BuiltinValueKind::CreateSplitContinuation:
   case BuiltinValueKind::DestroySplitContinuation:
     llvm_unreachable("lowered by IRGenSILFunction, which pairs the storage "

@@ -3435,7 +3435,9 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
   case BuiltinValueKind::AtomicStore:
   case BuiltinValueKind::AllocWithTailElems:
     llvm_unreachable("Handled above");
-  case BuiltinValueKind::None: return nullptr;
+  case BuiltinValueKind::ApplyPackSplit:
+  case BuiltinValueKind::None:
+    return nullptr;
 
   case BuiltinValueKind::GepRaw:
     if (Types.size() != 1) return nullptr;

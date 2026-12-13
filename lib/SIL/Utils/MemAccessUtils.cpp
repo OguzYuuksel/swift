@@ -2621,6 +2621,14 @@ static void visitBuiltinAddress(BuiltinInst *builtin,
       visitor(&builtin->getAllOperands()[0]);
       return;
 
+    // The continuation reads the input pack and initializes the optional
+    // result pack before returning.
+    case BuiltinValueKind::ApplyPackSplit:
+      visitor(&builtin->getArgumentOperands()[1]);
+      if (builtin->getArguments().size() == 3)
+        visitor(&builtin->getArgumentOperands()[2]);
+      return;
+
     // The await of a split continuation writes the value or the error into
     // its second or third operand.
     case BuiltinValueKind::GetSplitContinuationAddr:
