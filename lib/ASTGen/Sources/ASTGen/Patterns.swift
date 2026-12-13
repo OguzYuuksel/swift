@@ -55,13 +55,14 @@ extension ASTGenVisitor {
     )
   }
 
-  func generate(identifierPattern node: IdentifierPatternSyntax) -> BridgedNamedPattern {
+  func generate(identifierPattern node: IdentifierPatternSyntax, isPackBinding: Bool = false) -> BridgedNamedPattern {
     let (name, nameLoc) = self.generateIdentifierAndSourceLoc(node.identifier)
     return .createParsed(
       ctx,
       declContext: declContext,
       name: name,
-      loc: nameLoc
+      loc: nameLoc,
+      isPackBinding: isPackBinding
     )
   }
 
@@ -81,12 +82,46 @@ extension ASTGenVisitor {
     return BridgedAnyPattern.createImplicit(self.ctx).asPattern
   }
 
+  private func generate(tuplePatternElement element: TuplePatternElementSyntax, in tuple: TuplePatternSyntax) -> BridgedPattern {
+    guard ctx.langOpts.hasFeature(.PackDestructuring),
+          let expansion = element.pattern.as(ExpressionPatternSyntax.self)?.expression.as(PackExpansionExprSyntax.self)
+    else {
+      return self.generate(pattern: element.pattern)
+    }
+
+    // In a declaration, the name in `repeat each rest` is a new binding.
+    // Matching patterns instead go through the ordinary expression path.
+    guard let pack = expansion.repetitionPattern.as(PackElementExprSyntax.self),
+          let name = pack.pack.as(PatternExprSyntax.self)?.pattern.as(IdentifierPatternSyntax.self)
+    else {
+      self.diagnose(.expectedPackBinding, at: expansion.repetitionPattern)
+      return BridgedAnyPattern.createParsed(ctx, loc: generateSourceLoc(expansion)).asPattern
+    }
+
+    if let binding = tuple.parent?.as(PatternBindingSyntax.self),
+       let decl = binding.parent?.parent?.as(VariableDeclSyntax.self),
+       decl.bindingSpecifier.keywordKind == .let,
+       !decl.modifiers.contains(where: { $0.name.keywordKind == .async }),
+       declContext.isModuleScopeContext || (declContext.isLocalContext && !declContext.isClosureExpr) {
+      if tuple.elements.count < 2 || element.id != tuple.elements.last?.id {
+        self.diagnose(.packBindingPosition, at: name)
+      } else if binding.typeAnnotation != nil || binding.initializer == nil {
+        self.diagnose(.packBindingInitializer, at: name)
+      } else {
+        return self.generate(identifierPattern: name, isPackBinding: true).asPattern
+      }
+    } else {
+      self.diagnose(.packBindingContext, at: name)
+    }
+    return self.generate(identifierPattern: name).asPattern
+  }
+
   func generate(tuplePattern node: TuplePatternSyntax) -> BridgedPattern {
     if node.elements.count == 1, let firstElement = node.elements.first, firstElement.label == nil {
       return BridgedParenPattern.createParsed(
         self.ctx,
         lParenLoc: self.generateSourceLoc(node.leftParen),
-        subPattern: self.generate(pattern: firstElement.pattern),
+        subPattern: self.generate(tuplePatternElement: firstElement, in: node),
         rParenLoc: self.generateSourceLoc(node.rightParen)
       ).asPattern
     }
@@ -97,7 +132,7 @@ extension ASTGenVisitor {
         BridgedTuplePatternElt(
           Label: self.generateIdentifier($0.label),
           LabelLoc: self.generateSourceLoc($0.label),
-          ThePattern: self.generate(pattern: $0.pattern)
+          ThePattern: self.generate(tuplePatternElement: $0, in: node)
         )
       }.bridgedArray(in: self),
       rParenLoc: self.generateSourceLoc(node.rightParen)

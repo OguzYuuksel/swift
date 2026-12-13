@@ -77,10 +77,9 @@ BridgedIsPattern BridgedIsPattern_createParsed(BridgedASTContext cContext,
                 /*subPattern=*/nullptr, CheckedCastKind::Unresolved);
 }
 
-BridgedNamedPattern
-BridgedNamedPattern_createParsed(BridgedASTContext cContext,
-                                 BridgedDeclContext cDeclContext,
-                                 Identifier name, SourceLoc loc) {
+BridgedNamedPattern BridgedNamedPattern_createParsed(
+    BridgedASTContext cContext, BridgedDeclContext cDeclContext,
+    Identifier name, SourceLoc loc, bool isPackBinding) {
   auto &context = cContext.unbridged();
   auto *dc = cDeclContext.unbridged();
 
@@ -89,6 +88,8 @@ BridgedNamedPattern_createParsed(BridgedASTContext cContext,
   auto *varDecl = new (context) VarDecl(
       /*isStatic=*/false, VarDecl::Introducer::Let, loc, name, dc);
   auto *pattern = new (context) NamedPattern(varDecl);
+  if (isPackBinding)
+    pattern->setIsPackBinding();
   return pattern;
 }
 

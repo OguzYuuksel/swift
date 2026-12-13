@@ -3093,11 +3093,12 @@ BridgedIsPattern BridgedIsPattern_createParsed(BridgedASTContext cContext,
                                                swift::SourceLoc isLoc,
                                                BridgedTypeExpr cTypeExpr);
 
-SWIFT_NAME("BridgedNamedPattern.createParsed(_:declContext:name:loc:)")
+SWIFT_NAME("BridgedNamedPattern.createParsed(_:declContext:name:loc:isPackBinding:)")
 BridgedNamedPattern
 BridgedNamedPattern_createParsed(BridgedASTContext astContext,
                                  BridgedDeclContext declContext,
-                                 swift::Identifier name, swift::SourceLoc loc);
+                                 swift::Identifier name, swift::SourceLoc loc,
+                                 bool isPackBinding);
 
 SWIFT_NAME(
     "BridgedParenPattern.createParsed(_:lParenLoc:subPattern:rParenLoc:)")

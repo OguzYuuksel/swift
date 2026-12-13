@@ -111,6 +111,10 @@ extension Parser.LanguageFeatures {
     mapFeature(.CoroutineFunctions, to: .coroutineFunctions)
     mapFeature(.ExtendedSpecializedAttribute, to: .extendedSpecializedAttribute)
     mapFeature(.SingleYieldFunctions, to: .singleYieldFunctions)
+    // Older swift-syntax checkouts do not recognize this experimental grammar.
+    if let feature = Self(name: "PackDestructuring") {
+      mapFeature(.PackDestructuring, to: feature)
+    }
   }
 }
 
