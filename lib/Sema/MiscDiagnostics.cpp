@@ -288,7 +288,10 @@ static void diagSyntacticUseRestrictions(const Expr *E, const DeclContext *DC,
 
       // Diagnose single-element tuple expressions.
       if (auto *tupleExpr = dyn_cast<TupleExpr>(E)) {
+        // An implicit tuple may repackage a projected pack expansion.
         if (tupleExpr->getNumElements() == 1 &&
+            !(tupleExpr->isImplicit() &&
+              Ctx.LangOpts.hasFeature(Feature::PackDestructuring)) &&
             !isa<PackExpansionExpr>(tupleExpr->getElement(0))) {
           Ctx.Diags.diagnose(tupleExpr->getElementNameLoc(0),
                              diag::tuple_single_element)

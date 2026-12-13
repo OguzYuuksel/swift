@@ -1887,6 +1887,13 @@ namespace {
     }
 
     Type visitTupleElementExpr(TupleElementExpr *expr) {
+      // A synthesized projection of the trailing expansion of a tuple has
+      // no corresponding member that can be referenced by name.
+      if (expr->isImplicit() && expr->getType() &&
+          expr->getType()->is<PackExpansionType>() &&
+          CS.getASTContext().LangOpts.hasFeature(Feature::PackDestructuring))
+        return expr->getType();
+
       ASTContext &context = CS.getASTContext();
       DeclNameRef name(
           context.getIdentifier(llvm::utostr(expr->getFieldNumber())));

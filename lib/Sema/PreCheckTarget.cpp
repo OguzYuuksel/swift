@@ -40,6 +40,7 @@
 #include "swift/Sema/ConstraintSystem.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include <limits>
 
 using namespace swift;
 using namespace constraints;
@@ -1226,6 +1227,200 @@ public:
   }
 };
 
+/// The parser normally interprets `each (a, b)` as a call. Preserve that
+/// interpretation when there is a declaration named 'each' in scope.
+static void resolveTupleExpansion(PackExpansionExpr *expansion,
+                                  DeclContext *dc) {
+  auto *call = dyn_cast<CallExpr>(expansion->getPatternExpr());
+  if (!call)
+    return;
+  auto *callee = dyn_cast<UnresolvedDeclRefExpr>(call->getFn());
+  if (!callee || !callee->getName().isSimpleName("each"))
+    return;
+  auto *args = call->getArgs();
+  if (args->size() < 2 || args->hasAnyTrailingClosures() ||
+      args->hasAnyInOutArgs() ||
+      TypeChecker::lookupUnqualified(dc, callee->getName(), callee->getLoc()))
+    return;
+
+  auto &ctx = dc->getASTContext();
+  auto *tuple =
+      args->packIntoImplicitTupleOrParen(ctx, [](Expr *) { return Type(); });
+  expansion->setPatternExpr(
+      PackElementExpr::create(ctx, callee->getLoc(), tuple));
+}
+
+/// Split a direct `repeat each t` before argument matching, so the existing
+/// solver can bind scalar parameters, infer packs and rank overloads. Only
+/// project immutable storage: duplicating a call or getter would evaluate it
+/// multiple times. Leave abstract packs to the normal pack expansion rules.
+static bool splitTupleExpansion(DeclContext *dc, Expr *expr,
+                                SmallVectorImpl<Expr *> &elements) {
+  auto *expansion = dyn_cast<PackExpansionExpr>(expr);
+  if (!expansion)
+    return false;
+  auto *each = dyn_cast<PackElementExpr>(expansion->getPatternExpr());
+  if (!each)
+    return false;
+  if (auto *tuple = dyn_cast<TupleExpr>(each->getPackRefExpr())) {
+    llvm::append_range(elements, tuple->getElements());
+    return true;
+  }
+  auto *ref = dyn_cast<DeclRefExpr>(each->getPackRefExpr());
+  if (!ref)
+    return false;
+  auto *var = dyn_cast<VarDecl>(ref->getDecl());
+  if (!var || !var->isLet() || var->isAsyncLet() ||
+      var->hasAttachedPropertyWrapper() || var->isRecursiveValidation())
+    return false;
+
+  // Don't request a type for an untyped closure parameter or local binding
+  // whose type is being inferred by the surrounding constraint system.
+  if (isa<ParamDecl>(var)) {
+    if (!var->hasInterfaceType())
+      return false;
+  } else {
+    auto *pbd = var->getParentPatternBinding();
+    if (!pbd ||
+        !pbd->isInitializerChecked(pbd->getPatternEntryIndexForVarDecl(var)) ||
+        !var->hasStorage())
+      return false;
+    if (auto *name = var->getNamingPattern()) {
+      if (name->isSingletonPackBinding()) {
+        elements.push_back(ref);
+        return true;
+      }
+    }
+  }
+
+  // A local generic function can capture a tuple from an outer function.
+  // Project its fields in the generic environment of the use site.
+  auto &ctx = dc->getASTContext();
+  auto type = dc->mapTypeIntoEnvironment(var->getInterfaceType());
+  if (!type || type->hasError() || type->hasTypeVariable())
+    return false;
+  auto *tuple = type->getAs<TupleType>();
+  if (!tuple || !type->isCopyable())
+    return false;
+  if (tuple->containsPackExpansionType()) {
+    // SE-0399 already handles a tuple consisting of a single expansion.
+    // Split only a statically known prefix followed by one expansion.
+    auto fields = tuple->getElements();
+    if (fields.size() < 2 ||
+        !fields.back().getType()->is<PackExpansionType>() ||
+        llvm::any_of(fields.drop_back(), [](const TupleTypeElt &field) {
+          return field.getType()->is<PackExpansionType>();
+        }))
+      return false;
+  }
+  if (tuple->getNumElements() == 0) {
+    // Only elide references to eagerly initialized empty suffixes. A
+    // reference to a library global can trigger lazy initialization.
+    auto *name = isa<ParamDecl>(var) ? nullptr : var->getNamingPattern();
+    return name && name->isPackBinding() &&
+           (var->getDeclContext()->isLocalContext() || var->isTopLevelGlobal());
+  }
+
+  for (auto index : range(tuple->getNumElements())) {
+    auto *base =
+        new (ctx) DeclRefExpr(ref->getDeclRef(), ref->getNameLoc(),
+                              ref->isImplicit(), ref->getAccessSemantics());
+    auto *projection = new (ctx)
+        TupleElementExpr(base, SourceLoc(), index, ref->getLoc(), Type());
+    projection->setImplicit();
+    auto field = tuple->getElement(index).getType();
+    if (field->is<PackExpansionType>()) {
+      // Materialize the projected expansion as a tuple so that the usual
+      // value pack rules can forward it without assuming a particular arity.
+      projection->setType(field);
+      auto *tail = TupleExpr::createImplicit(ctx, {projection}, {});
+      auto *element =
+          PackElementExpr::create(ctx, each->getStartLoc(), tail, true);
+      elements.push_back(PackExpansionExpr::create(
+          ctx, expansion->getStartLoc(), element, nullptr, true));
+    } else {
+      elements.push_back(projection);
+    }
+  }
+  return true;
+}
+
+static void splitTupleArguments(DeclContext *dc, CallExpr *call) {
+  auto *args = call->getArgs();
+  if (args->getOriginalArgs() != args || args->isImplicit() ||
+      llvm::none_of(args->getArgExprs(),
+                    [](Expr *arg) { return isa<PackExpansionExpr>(arg); }))
+    return;
+
+  auto &ctx = dc->getASTContext();
+  SmallVector<Argument, 8> result;
+  std::optional<unsigned> firstTrailing;
+  bool changed = false;
+  for (auto index : range(args->size())) {
+    if (args->getFirstTrailingClosureIndex() == index)
+      firstTrailing = result.size();
+    auto arg = args->get(index);
+    SmallVector<Expr *, 4> elements;
+    if (arg.hasLabel() || !splitTupleExpansion(dc, arg.getExpr(), elements)) {
+      result.push_back(arg);
+      continue;
+    }
+
+    // ArgumentList stores its size in 16 bits.
+    if (result.size() + elements.size() + (args->size() - index - 1) >
+        std::numeric_limits<uint16_t>::max())
+      return;
+    for (auto *element : elements)
+      result.push_back(Argument::unlabeled(element));
+    changed = true;
+  }
+  if (changed)
+    call->setArgs(ArgumentList::createParsed(ctx, args->getLParenLoc(), result,
+                                             args->getRParenLoc(),
+                                             firstTrailing));
+}
+
+/// Reconstitute a tuple such as `(head, repeat each tail)`. Singleton
+/// tuples collapse to a parenthesized expression as usual.
+static Expr *splitTupleElements(DeclContext *dc, Expr *expr) {
+  auto &ctx = dc->getASTContext();
+  auto *tuple = dyn_cast<TupleExpr>(expr);
+  auto *paren = dyn_cast<ParenExpr>(expr);
+  if (tuple && llvm::none_of(tuple->getElements(), [](Expr *element) {
+        return isa<PackExpansionExpr>(element);
+      }))
+    return expr;
+  if (paren && !isa<PackExpansionExpr>(paren->getSubExpr()))
+    return expr;
+
+  SmallVector<Expr *, 4> elements;
+  SmallVector<Identifier, 4> names;
+  SmallVector<SourceLoc, 4> nameLocs;
+  bool changed = false;
+  for (auto i : range(tuple ? tuple->getNumElements() : 1u)) {
+    auto *element = tuple ? tuple->getElement(i) : paren->getSubExpr();
+    auto name = tuple ? tuple->getElementName(i) : Identifier();
+    if (name.empty() && splitTupleExpansion(dc, element, elements)) {
+      names.resize(elements.size());
+      nameLocs.resize(elements.size());
+      changed = true;
+    } else {
+      elements.push_back(element);
+      names.push_back(name);
+      nameLocs.push_back(tuple ? tuple->getElementNameLoc(i) : SourceLoc());
+    }
+  }
+  if (!changed)
+    return expr;
+
+  auto left = tuple ? tuple->getLParenLoc() : paren->getLParenLoc();
+  auto right = tuple ? tuple->getRParenLoc() : paren->getRParenLoc();
+  if (elements.size() == 1 && names.front().empty())
+    return new (ctx) ParenExpr(left, elements.front(), right);
+  return TupleExpr::create(ctx, left, elements, names, nameLocs, right,
+                           expr->isImplicit());
+}
+
 class PreCheckTarget final : public ASTWalker {
   ASTContext &Ctx;
   DeclContext *DC;
@@ -1334,6 +1529,10 @@ public:
 
   PreWalkResult<Expr *> walkToExprPre(Expr *expr) override {
     auto &diags = Ctx.Diags;
+
+    if (Ctx.LangOpts.hasFeature(Feature::PackDestructuring))
+      if (auto *expansion = dyn_cast<PackExpansionExpr>(expr))
+        resolveTupleExpansion(expansion, DC);
 
     // Fold sequence expressions.
     if (auto *seqExpr = dyn_cast<SequenceExpr>(expr)) {
@@ -1542,6 +1741,13 @@ public:
     if (auto *ce = dyn_cast<ClosureExpr>(expr)) {
       assert(DC == ce && "DeclContext imbalance");
       DC = ce->getParent();
+    }
+
+    if (Ctx.LangOpts.hasFeature(Feature::PackDestructuring)) {
+      if (auto *call = dyn_cast<CallExpr>(expr))
+        splitTupleArguments(DC, call);
+      else if (isa<TupleExpr, ParenExpr>(expr))
+        expr = splitTupleElements(DC, expr);
     }
 
     if (auto *apply = dyn_cast<ApplyExpr>(expr)) {
