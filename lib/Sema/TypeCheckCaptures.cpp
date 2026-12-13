@@ -16,14 +16,15 @@
 //===----------------------------------------------------------------------===//
 
 #include "TypeCheckConcurrency.h"
-#include "TypeChecker.h"
 #include "TypeCheckObjC.h"
+#include "TypeChecker.h"
 #include "swift/AST/ASTWalker.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/Expr.h"
 #include "swift/AST/ForeignErrorConvention.h"
 #include "swift/AST/GenericSignature.h"
 #include "swift/AST/Initializer.h"
+#include "swift/AST/PackSplit.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/SourceFile.h"
@@ -1199,6 +1200,18 @@ CaptureInfo CaptureInfoRequest::evaluate(Evaluator &evaluator,
             diag::objc_generic_extension_using_type_parameter_here);
       }
     }
+  }
+
+  // A split continuation receives the head and tail as arguments. The
+  // original value pack is not an implicit capture of the continuation.
+  if (isPackSplitContinuation(AFD)) {
+    auto info = finder.getCaptureInfo();
+    for (auto capture : info.getCaptures()) {
+      if (capture.isLocalCapture())
+        AFD->getASTContext().Diags.diagnose(capture.getLoc(),
+                                            diag::pack_split_captures_input);
+    }
+    return info;
   }
 
   return finder.getCaptureInfo();

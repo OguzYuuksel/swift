@@ -14,6 +14,7 @@
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/Expr.h"
+#include "swift/AST/PackSplit.h"
 #include "swift/AST/Stmt.h"
 #include "swift/SIL/InstructionUtils.h"
 #include "swift/SIL/SILConstants.h"
@@ -46,6 +47,10 @@ static void diagnoseMissingReturn(const UnreachableInst *UI,
   if (auto *FD = FLoc.getAsASTNode<FuncDecl>()) {
     ResTy = FD->getResultInterfaceType();
     BS = FD->getBody(/*canSynthesize=*/false);
+    // Keep the last expression for the fix-it, but describe the source
+    // function rather than its synthesized nonempty branch.
+    if (isPackSplitContinuation(FD))
+      FLoc = RegularLocation(cast<FuncDecl>(FD->getParent()));
   } else if (auto *CD = FLoc.getAsASTNode<ConstructorDecl>()) {
     ResTy = CD->getResultInterfaceType();
     BS = CD->getBody();

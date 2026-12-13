@@ -34,6 +34,7 @@
 #include "swift/AST/Identifier.h"
 #include "swift/AST/Initializer.h"
 #include "swift/AST/NameLookup.h"
+#include "swift/AST/PackSplit.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PrettyStackTrace.h"
 #include "swift/AST/SourceFile.h"
@@ -68,11 +69,14 @@ namespace {
   class ContextualizationWalker : public ASTWalker {
     DeclContext *ParentDC;
 
-    ContextualizationWalker(DeclContext *parent) : ParentDC(parent) {}
+    bool BeforeTypeChecking;
+    ContextualizationWalker(DeclContext *parent, bool beforeTypeChecking)
+        : ParentDC(parent), BeforeTypeChecking(beforeTypeChecking) {}
 
   public:
-    static void contextualize(ASTNode node, DeclContext *DC) {
-      node.walk(ContextualizationWalker(DC));
+    static void contextualize(ASTNode node, DeclContext *DC,
+                              bool beforeTypeChecking = false) {
+      node.walk(ContextualizationWalker(DC, beforeTypeChecking));
     }
 
     MacroWalking getMacroWalkingBehavior() const override {
@@ -88,10 +92,25 @@ namespace {
     PreWalkResult<Expr *> walkToExprPre(Expr *E) override {
       if (auto *CE = dyn_cast<AbstractClosureExpr>(E)) {
         CE->setParent(ParentDC);
+        // A parsed closure still has to resolve its references before
+        // capture analysis. Its body already has the closure as its parent.
+        if (BeforeTypeChecking)
+          return Action::SkipNode(E);
         contextualize(CE->getBody(), CE);
 
         TypeChecker::computeCaptures(CE);
         return Action::SkipNode(E);
+      }
+
+      if (BeforeTypeChecking) {
+        if (auto *single = dyn_cast<SingleValueStmtExpr>(E)) {
+          // The expression's constraint system must use the continuation's
+          // generic environment when resolving references to its parameters.
+          auto *wrapped = SingleValueStmtExpr::createWithWrappedBranches(
+              ParentDC->getASTContext(), single->getStmt(), ParentDC,
+              /*mustBeExpr=*/true);
+          return Action::Continue(wrapped);
+        }
       }
 
       // Caller-side default arguments need their @autoclosures checked.
@@ -140,7 +159,8 @@ namespace {
         // Make sure the desugared `while` statement is computed such that
         // we contextualize it, and to ensure it's present for other subsequent
         // type-checker walks.
-        FES->getDesugaredStmt();
+        if (!BeforeTypeChecking)
+          FES->getDesugaredStmt();
       }
 
       return Action::Continue(S);
@@ -2928,6 +2948,12 @@ static void addImplicitReturnIfNeeded(BraceStmt *body, DeclContext *dc) {
     return;
 
   if (auto *fd = dyn_cast<FuncDecl>(dc)) {
+    // The guard is part of the source body even when the nonempty branch
+    // contains only one expression.
+    if (isPackSplitContinuation(fd) &&
+        !ctx.LangOpts.hasFeature(Feature::ImplicitLastExprResults))
+      return;
+
     // Don't apply if we have a result builder, or a Void return type.
     if (fd->getResultBuilderType() || fd->getResultInterfaceType()->isVoid())
       return;
@@ -2961,6 +2987,196 @@ static void addImplicitReturnIfNeeded(BraceStmt *body, DeclContext *dc) {
   }
 }
 
+/// Introduce a new generic scope for the statements dominated by a
+/// successful split. Even in a generic caller the first element is a
+/// scalar and the remainder is a distinct, possibly empty pack.
+static BraceStmt *formPackSplitContinuation(FuncDecl *fn, BraceStmt *body) {
+  if (body->getElements().size() < 2)
+    return nullptr;
+  auto *guard =
+      dyn_cast_or_null<GuardStmt>(dyn_cast<Stmt *>(body->getFirstElement()));
+  if (!guard || guard->getCond().size() != 1)
+    return nullptr;
+  auto &condition = guard->getCond().front();
+  auto *binding =
+      dyn_cast_or_null<BindingPattern>(condition.getPatternOrNull());
+  if (!binding || binding->getIntroducer() != VarDecl::Introducer::Let)
+    return nullptr;
+  auto *exprPat = dyn_cast<ExprPattern>(binding->getSubPattern());
+  if (!exprPat)
+    return nullptr;
+  auto *tuple = dyn_cast<TupleExpr>(exprPat->getSubExpr());
+  if (!tuple || tuple->getNumElements() != 2 ||
+      !tuple->getElementName(0).empty() || !tuple->getElementName(1).empty())
+    return nullptr;
+
+  auto getPackRef = [](Expr *expr) -> Expr * {
+    auto *expansion = dyn_cast<PackExpansionExpr>(expr);
+    if (!expansion)
+      return nullptr;
+    auto *element = dyn_cast<PackElementExpr>(expansion->getPatternExpr());
+    return element ? element->getPackRefExpr() : nullptr;
+  };
+  auto getBinding = [](Expr *expr) -> VarDecl * {
+    auto *pat = dyn_cast_or_null<UnresolvedPatternExpr>(expr);
+    if (!pat)
+      return nullptr;
+    auto *name = dyn_cast<NamedPattern>(pat->getSubPattern());
+    return name ? name->getDecl() : nullptr;
+  };
+  auto *head = getBinding(tuple->getElement(0));
+  auto *tail = getBinding(getPackRef(tuple->getElement(1)));
+  if ((!head && !isa<DiscardAssignmentExpr>(tuple->getElement(0))) || !tail ||
+      (head && head->getName() == tail->getName()))
+    return nullptr;
+
+  // Initially support a direct forwarding expansion of the sole pack
+  // parameter of a synchronous, nonthrowing free function.
+  auto *init = dyn_cast_or_null<TupleExpr>(condition.getInitializerOrNull());
+  if (!init || init->getNumElements() != 1 ||
+      !init->getElementName(0).empty() ||
+      !fn->getDeclContext()->isModuleScopeContext() || fn->hasAsync() ||
+      fn->getEffectiveThrownErrorType() || fn->getParameters()->size() != 1 ||
+      !fn->getGenericParams() || fn->getGenericParams()->size() != 1 ||
+      fn->getResultBuilderType())
+    return nullptr;
+  auto *arg = fn->getParameters()->front();
+  auto *ref =
+      dyn_cast_or_null<UnresolvedDeclRefExpr>(getPackRef(init->getElement(0)));
+  if (!ref || !ref->getName().isSimpleName() || ref->getName().isSpecial() ||
+      ref->getName().getBaseIdentifier() != arg->getBaseIdentifier())
+    return nullptr;
+
+  auto *pack = fn->getGenericParams()->getParams().front();
+  auto signature = fn->getGenericSignature();
+  if (!pack->isParameterPack() || !signature ||
+      arg->getSpecifier() != ParamSpecifier::Default)
+    return nullptr;
+
+  // Conformance requirements distribute over the split. Other constraints,
+  // such as a same-type requirement on an associated type, need a separate
+  // substitution rule.
+  SmallVector<ProtocolDecl *, 2> protocols;
+  for (auto &requirement : signature.getRequirements()) {
+    if (requirement.getKind() != RequirementKind::Conformance ||
+        !requirement.getFirstType()->isEqual(pack->getDeclaredInterfaceType()))
+      return nullptr;
+    auto *proto = requirement.getProtocolDecl();
+    if (!proto->getInvertibleProtocolKind())
+      protocols.push_back(proto);
+  }
+
+  auto &ctx = fn->getASTContext();
+  auto *argType = arg->getInterfaceType()->getAs<PackExpansionType>();
+  if (!argType ||
+      !argType->getPatternType()->isEqual(pack->getDeclaredInterfaceType()))
+    return nullptr;
+  Type result = fn->getResultInterfaceType();
+  if (!result || result->hasError())
+    return nullptr;
+  bool returnsPack = false;
+  if (auto *tupleTy = result->getAs<TupleType>()) {
+    returnsPack = tupleTy->getNumElements() == 1 &&
+                  tupleTy->getElement(0).getType()->isEqual(argType);
+  }
+  if (!returnsPack && !result->isVoid() && !isDirectPackSplitResult(result))
+    return nullptr;
+
+  auto *failure = guard->getBody();
+  if (failure->empty())
+    return nullptr;
+  auto *last =
+      dyn_cast_or_null<ReturnStmt>(dyn_cast<Stmt *>(failure->getLastElement()));
+  if (!last)
+    return nullptr;
+  if (returnsPack) {
+    auto *empty = dyn_cast_or_null<TupleExpr>(last->getResult());
+    if (!empty || empty->getNumElements() != 0)
+      return nullptr;
+    // In the failure branch the input is empty, so re-expanding it
+    // provides the empty result with the original pack's type.
+    auto at = empty->getLoc();
+    auto *paramRef = new (ctx) DeclRefExpr(arg, DeclNameLoc(at), true);
+    auto *each = PackElementExpr::create(ctx, at, paramRef, true);
+    auto *expansion = PackExpansionExpr::create(ctx, at, each, nullptr, true);
+    last->setResult(TupleExpr::createImplicit(ctx, {expansion}, {}));
+  }
+
+  auto loc = guard->getEndLoc();
+  auto *h = GenericTypeParamDecl::createParsed(fn, ctx.getIdentifier("$Head"),
+                                               loc, SourceLoc(), 0,
+                                               GenericTypeParamKind::Type);
+  auto *t = GenericTypeParamDecl::createParsed(
+      fn, ctx.getIdentifier("$Tail"), loc, loc, 1, GenericTypeParamKind::Pack);
+  if (!protocols.empty()) {
+    for (auto *param : {h, t}) {
+      SmallVector<TypeRepr *, 2> refs;
+      for (auto *proto : protocols) {
+        auto *ref = UnqualifiedIdentTypeRepr::create(
+            ctx, DeclNameLoc(loc), DeclNameRef(proto->getName()));
+        ref->setValue(proto, fn);
+        refs.push_back(ref);
+      }
+      TypeRepr *constraint = refs.front();
+      if (refs.size() > 1)
+        constraint = CompositionTypeRepr::create(ctx, refs, loc, {loc, loc});
+      InheritedEntry entry(constraint);
+      param->setInherited(ctx.AllocateCopy(ArrayRef<InheritedEntry>(entry)));
+    }
+  }
+  auto *genericParams = GenericParamList::create(ctx, loc, {h, t}, loc);
+  auto param = [&](VarDecl *name) {
+    return ParamDecl::createParsed(
+        ctx, SourceLoc(), {}, Identifier(), loc,
+        name ? name->getBaseIdentifier() : Identifier(), nullptr, nullptr, fn);
+  };
+  auto *x = param(head);
+  auto *xs = param(tail);
+  auto *parameters = ParameterList::create(ctx, loc, {x, xs}, loc);
+  auto name = DeclName(ctx, ctx.getIdentifier(PackSplitContinuationName),
+                       {Identifier(), Identifier()});
+  auto typeRef = [&](GenericTypeParamDecl *param) {
+    auto *repr = UnqualifiedIdentTypeRepr::create(
+        ctx, DeclNameLoc(loc), DeclNameRef(param->getName()));
+    repr->setValue(param, fn);
+    return repr;
+  };
+  auto tailExpansion = [&]() {
+    return new (ctx) PackExpansionTypeRepr(
+        loc, new (ctx) PackElementTypeRepr(loc, typeRef(t)));
+  };
+  x->setTypeRepr(typeRef(h));
+  xs->setTypeRepr(tailExpansion());
+  TypeRepr *resultRepr = nullptr;
+  if (returnsPack)
+    resultRepr =
+        TupleTypeRepr::create(ctx, {typeRef(h), tailExpansion()}, {loc, loc});
+  else if (!result->isVoid()) {
+    auto *scalar = result->getAnyNominal();
+    auto *repr = UnqualifiedIdentTypeRepr::create(
+        ctx, DeclNameLoc(loc), DeclNameRef(scalar->getName()));
+    repr->setValue(scalar, fn);
+    resultRepr = repr;
+  }
+
+  auto *success = FuncDecl::create(
+      ctx, {}, StaticSpellingKind::None, loc, name, loc, false, {}, false, {},
+      nullptr, genericParams, parameters, nullptr, resultRepr, fn);
+  success->setSynthesized();
+  auto *continuation =
+      BraceStmt::create(ctx, body->getElements()[1].getStartLoc(),
+                        body->getElements().drop_front(), body->getRBraceLoc());
+  success->setBodyParsed(continuation);
+  ContextualizationWalker::contextualize(continuation, success,
+                                         /*beforeTypeChecking=*/true);
+  auto *emptyBody = BraceStmt::create(
+      ctx, failure->getLBraceLoc(), failure->getElements(), last->getEndLoc());
+  auto *empty = new (ctx) DoStmt(LabeledStmtInfo(), guard->getStartLoc(),
+                                 emptyBody, /*implicit=*/true);
+  return BraceStmt::create(ctx, body->getLBraceLoc(), {empty, success},
+                           body->getRBraceLoc());
+}
+
 BraceStmt *
 PreCheckFunctionBodyRequest::evaluate(Evaluator &evaluator,
                                       AbstractFunctionDecl *AFD) const {
@@ -2970,6 +3186,15 @@ PreCheckFunctionBodyRequest::evaluate(Evaluator &evaluator,
   auto *body = AFD->getBody();
   assert(body && "Expected body");
   assert(!AFD->isBodyTypeChecked() && "Body already type-checked?");
+
+  if (ctx.LangOpts.hasFeature(Feature::PackDestructuring)) {
+    if (auto *fn = dyn_cast<FuncDecl>(AFD)) {
+      if (auto *split = formPackSplitContinuation(fn, body)) {
+        body = split;
+        fn->setBodyParsed(body);
+      }
+    }
+  }
 
   // Insert an implicit return if needed.
   addImplicitReturnIfNeeded(body, AFD);

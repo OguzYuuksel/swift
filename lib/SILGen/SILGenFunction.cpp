@@ -29,8 +29,9 @@
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/FileUnit.h"
 #include "swift/AST/GenericEnvironment.h"
-#include "swift/AST/Initializer.h"
 #include "swift/AST/ImportCache.h"
+#include "swift/AST/Initializer.h"
+#include "swift/AST/PackSplit.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/PropertyWrappers.h"
 #include "swift/AST/SourceFile.h"
@@ -150,8 +151,8 @@ DeclName SILGenModule::getMagicFunctionName(DeclContext *dc) {
     if (auto accessor = dyn_cast<AccessorDecl>(absFunc))
       return accessor->getStorage()->getName();
     if (auto func = dyn_cast<FuncDecl>(absFunc)) {
-      // If this is a defer body, use the parent name.
-      if (func->isDeferBody()) {
+      // Compiler-generated bodies retain the enclosing function's name.
+      if (func->isDeferBody() || isPackSplitContinuation(func)) {
         return getMagicFunctionName(func->getParent());
       }
     }
@@ -1241,6 +1242,45 @@ SILGenFunction::emitClosureValue(SILLocation loc, SILDeclRef constant,
   return result;
 }
 
+/// Dispatch a conditional pack binding before entering the empty case.
+/// The success continuation takes a borrowed head and suffix, and writes
+/// into the corresponding slots of the caller's result pack, if present.
+static void emitPackSplit(SILGenFunction &SGF, FuncDecl *fn,
+                          FuncDecl *success) {
+  auto &ctx = SGF.getASTContext();
+  auto &B = SGF.B;
+  SILLocation loc = success;
+  auto subs = SGF.getForwardingSubstitutionMap();
+  auto pack =
+      cast<PackType>(subs.getReplacementTypes().front()->getCanonicalType());
+  auto count = B.createPackLength(loc, pack);
+  auto wordTy = SILType::getBuiltinWordType(ctx);
+  auto boolTy = SILType::getBuiltinIntegerType(1, ctx);
+  auto zero = B.createIntegerLiteral(loc, wordTy, 0);
+  auto empty = B.createBuiltinBinaryFunction(loc, "cmp_eq", wordTy, boolTy,
+                                             {count, zero});
+  auto *nonemptyBB = SGF.createBasicBlock();
+  auto *emptyBB = SGF.createBasicBlockAfter(nonemptyBB);
+  B.createCondBranch(loc, empty, emptyBB, nonemptyBB);
+  B.emitBlock(nonemptyBB);
+
+  auto continuation = SGF.emitGlobalFunctionRef(loc, SILDeclRef(success));
+  auto arguments = SGF.F.getArguments();
+  SmallVector<SILValue, 3> operands{continuation, arguments.back()};
+  if (arguments.size() == 2)
+    operands.push_back(arguments.front());
+  auto direct = isDirectPackSplitResult(fn->getResultInterfaceType());
+  auto resultTy = direct ? SGF.getLoweredType(fn->getResultInterfaceType())
+                         : SILType::getEmptyTupleType(ctx);
+  auto value = B.createBuiltin(loc, BuiltinNames::ApplyPackSplit, resultTy,
+                               subs, operands);
+  SmallVector<SILValue, 1> results;
+  if (direct)
+    results.push_back(value);
+  SGF.Cleanups.emitBranchAndCleanups(SGF.ReturnDest, loc, results);
+  B.emitBlock(emptyBB);
+}
+
 void SILGenFunction::emitFunction(FuncDecl *fd) {
   MagicFunctionName = SILGenModule::getMagicFunctionName(fd);
 
@@ -1261,6 +1301,16 @@ void SILGenFunction::emitFunction(FuncDecl *fd) {
 
     assert(!fd->isBodySkipped());
     emitProfilerIncrement(fd->getTypecheckedBody());
+
+    if (getASTContext().LangOpts.hasFeature(Feature::PackDestructuring)) {
+      auto *body = fd->getTypecheckedBody();
+      if (!body->empty()) {
+        auto *decl = dyn_cast<Decl *>(body->getLastElement());
+        auto *success = dyn_cast_or_null<FuncDecl>(decl);
+        if (success && isPackSplitContinuation(success))
+          emitPackSplit(*this, fd, success);
+      }
+    }
 
     // Emit the actual function body as usual
     emitStmt(fd->getTypecheckedBody());
